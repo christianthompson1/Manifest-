@@ -1,4 +1,5 @@
-import { MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
+import { MIRExpr, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
+import { capabilityCovers, capabilityOverlaps } from '../runtime/host-providers.ts';
 import { formatSemanticType, SemanticDiagnostic, SemanticType } from '../semantics/types.ts';
 
 const WASM_I32 = 0x7f;
@@ -72,19 +73,124 @@ export interface WasmTargetBuildResult {
   diagnostics: SemanticDiagnostic[];
 }
 
+function buildCheckedAddI64Body(): number[] {
+  // params: a(0: i64), b(1: i64); extra local: res(2: i64)
+  return [
+    0x01, 0x01, WASM_I64, // 1 local of i64
+    0x20, 0x00, // local.get 0
+    0x20, 0x01, // local.get 1
+    0x7c,       // i64.add
+    0x22, 0x02, // local.tee 2 (res)
+    0x20, 0x00, // local.get 0 (a)
+    0x85,       // i64.xor (res ^ a)
+    0x20, 0x02, // local.get 2 (res)
+    0x20, 0x01, // local.get 1 (b)
+    0x85,       // i64.xor (res ^ b)
+    0x83,       // i64.and
+    0x42, 0x00, // i64.const 0
+    0x53,       // i64.lt_s
+    0x04, WASM_VOID_BLOCK, // if overflow
+    0x00,       // unreachable
+    0x0b,       // end
+    0x20, 0x02, // local.get 2
+    0x0b,       // end
+  ];
+}
+
+function buildCheckedSubI64Body(): number[] {
+  // params: a(0: i64), b(1: i64); extra local: res(2: i64)
+  // overflow iff ((a ^ b) & (res ^ a)) < 0
+  return [
+    0x01, 0x01, WASM_I64,
+    0x20, 0x00, // local.get 0
+    0x20, 0x01, // local.get 1
+    0x7d,       // i64.sub
+    0x22, 0x02, // local.tee 2 (res)
+    0x20, 0x00, // local.get 0 (a)
+    0x85,       // i64.xor (res ^ a)
+    0x20, 0x00, // local.get 0 (a)
+    0x20, 0x01, // local.get 1 (b)
+    0x85,       // i64.xor (a ^ b)
+    0x83,       // i64.and
+    0x42, 0x00, // i64.const 0
+    0x53,       // i64.lt_s
+    0x04, WASM_VOID_BLOCK,
+    0x00,       // unreachable
+    0x0b,
+    0x20, 0x02,
+    0x0b,
+  ];
+}
+
+function buildCheckedMulI64Body(): number[] {
+  // params: a(0: i64), b(1: i64); extra local: res(2: i64)
+  const i64MinBytes = encodeSLEB128BigInt(-9223372036854775808n);
+  const minusOneBytes = encodeSLEB128BigInt(-1n);
+  return [
+    0x01, 0x01, WASM_I64,
+    // if a == 0 || b == 0 -> return 0
+    0x20, 0x00, 0x50, 0x04, WASM_VOID_BLOCK, 0x42, 0x00, 0x0f, 0x0b,
+    0x20, 0x01, 0x50, 0x04, WASM_VOID_BLOCK, 0x42, 0x00, 0x0f, 0x0b,
+    // trap on (i64::MIN * -1) or (-1 * i64::MIN)
+    0x20, 0x00, 0x42, ...i64MinBytes, 0x51,
+    0x20, 0x01, 0x42, ...minusOneBytes, 0x51,
+    0x71, // i32.and
+    0x20, 0x01, 0x42, ...i64MinBytes, 0x51,
+    0x20, 0x00, 0x42, ...minusOneBytes, 0x51,
+    0x71, // i32.and
+    0x72, // i32.or
+    0x04, WASM_VOID_BLOCK, 0x00, 0x0b,
+    // res = a * b; if res / b != a -> unreachable
+    0x20, 0x00,
+    0x20, 0x01,
+    0x7e,       // i64.mul
+    0x22, 0x02, // local.tee 2 (res)
+    0x20, 0x01, // local.get 1 (b)
+    0x7f,       // i64.div_s
+    0x20, 0x00, // local.get 0 (a)
+    0x52,       // i64.ne
+    0x04, WASM_VOID_BLOCK, 0x00, 0x0b,
+    0x20, 0x02,
+    0x0b,
+  ];
+}
+
+function buildCheckedDivF64Body(): number[] {
+  // params: a(0: f64), b(1: f64)
+  return [
+    0x00, // 0 extra locals
+    0x20, 0x01,
+    0x44, ...encodeF64LE(0.0),
+    0x61, // f64.eq
+    0x04, WASM_VOID_BLOCK,
+    0x00, // unreachable on f64 div by zero
+    0x0b,
+    0x20, 0x00,
+    0x20, 0x01,
+    0xa3, // f64.div
+    0x0b,
+  ];
+}
+
 /**
  * Compiles a Typed Manifest IR (`MIRModule`) directly into a W3C WebAssembly v1.0
  * binary module (`.wasm`) + readable `.wat` text inspection.
  *
- * Imports `env.print_i32` and `env.print_f64` for `console` output compatibility
- * with `WasmExecutionProvider` and standard browser/Node WebAssembly hosts.
+ * Enforces checked 64-bit signed integer arithmetic traps (`unreachable` on overflow),
+ * float division-by-zero traps (`unreachable`), strict control-flow nesting validation,
+ * and rejects unsupported heap constructs/types without silent fallbacks.
  */
 export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
   const diagnostics: SemanticDiagnostic[] = [];
 
-  const fail = (message: string, line = 1, column = 1): WasmTargetBuildResult => {
+  const fail = (
+    message: string,
+    line = 1,
+    column = 1,
+    code = 'E_WASM_UNSUPPORTED_CONSTRUCT'
+  ): WasmTargetBuildResult => {
     diagnostics.push({
-      code: 'E_WASM_UNSUPPORTED_CONSTRUCT',
+      code,
       severity: 'error',
       message,
       line,
@@ -102,21 +208,43 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
     return fail(`Direct WebAssembly target does not support algebraic enum '${userEnums[0].name}' yet`);
   }
 
-  // Imports:
-  // func 0: (import "env" "print_i32" (param i32))
-  // func 1: (import "env" "print_f64" (param f64))
-  // func 2: (import "env" "print_i64" (param i64))
+  // Verify capability consistency unconditionally (requires/provides vs denies, hierarchical overlap)
+  for (const r of mir.requires) {
+    for (const d of mir.denies) {
+      if (capabilityOverlaps(r, d)) {
+        return fail(`Conflicting capability declaration: '${r}' conflicts with denied '${d}'`, 1, 1, 'E_WASM_CAPABILITY_CONFLICT');
+      }
+    }
+  }
+  for (const p of mir.provides) {
+    for (const d of mir.denies) {
+      if (capabilityOverlaps(p, d)) {
+        return fail(`Conflicting capability declaration: provided '${p}' conflicts with denied '${d}'`, 1, 1, 'E_WASM_CAPABILITY_CONFLICT');
+      }
+    }
+  }
+
+  // Imports (0..2):
   const IMPORT_PRINT_I32 = 0;
   const IMPORT_PRINT_F64 = 1;
   const IMPORT_PRINT_I64 = 2;
   const IMPORT_COUNT = 3;
 
+  // Internal checked arithmetic runtime helpers (3..6):
+  const FN_CHECKED_ADD_I64 = 3;
+  const FN_CHECKED_SUB_I64 = 4;
+  const FN_CHECKED_MUL_I64 = 5;
+  const FN_CHECKED_DIV_F64 = 6;
+  const HELPER_COUNT = 4;
+
+  const USER_FN_BASE = IMPORT_COUNT + HELPER_COUNT;
+
   const fnIndices = new Map<string, number>();
   mir.functions.forEach((fn, idx) => {
-    fnIndices.set(fn.name, IMPORT_COUNT + idx);
+    fnIndices.set(fn.name, USER_FN_BASE + idx);
   });
 
-  // Validate global types
+  // Validate global types strictly (zero fallbacks)
   const globalValTypes: number[] = [];
   for (const g of mir.globals) {
     const wt = mapWasmValType(g.type);
@@ -124,30 +252,54 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
       return fail(
         `Global '${g.name}' has non-numeric type '${formatSemanticType(g.type)}' unsupported by standalone WASM target`,
         g.span.line,
-        g.span.column
+        g.span.column,
+        'E_WASM_UNSUPPORTED_TYPE'
       );
     }
     globalValTypes.push(wt);
   }
 
-  // Type section entries
-  // type 0: (i32) -> ()
-  // type 1: (f64) -> ()
-  // type 2: (i64) -> ()
+  // Type section entries:
+  // 0: (i32) -> ()
+  // 1: (f64) -> ()
+  // 2: (i64) -> ()
+  // 3: (i64, i64) -> i64
+  // 4: (f64, f64) -> f64
+  const TYPE_I64_BINOP = 3;
+  const TYPE_F64_BINOP = 4;
   const typeEntries: number[][] = [
     [0x60, 0x01, WASM_I32, 0x00],
     [0x60, 0x01, WASM_F64, 0x00],
     [0x60, 0x01, WASM_I64, 0x00],
+    [0x60, 0x02, WASM_I64, WASM_I64, 0x01, WASM_I64],
+    [0x60, 0x02, WASM_F64, WASM_F64, 0x01, WASM_F64],
   ];
 
-  const fnTypeIndices: number[] = [];
-  const fnBodies: number[][] = [];
+  // Register helper functions first in func/code sections (indices 3..6)
+  const fnTypeIndices: number[] = [
+    TYPE_I64_BINOP,
+    TYPE_I64_BINOP,
+    TYPE_I64_BINOP,
+    TYPE_F64_BINOP,
+  ];
+  const checkedAddBody = buildCheckedAddI64Body();
+  const checkedSubBody = buildCheckedSubI64Body();
+  const checkedMulBody = buildCheckedMulI64Body();
+  const checkedDivF64Body = buildCheckedDivF64Body();
+  const fnBodies: number[][] = [
+    [...encodeULEB128(checkedAddBody.length), ...checkedAddBody],
+    [...encodeULEB128(checkedSubBody.length), ...checkedSubBody],
+    [...encodeULEB128(checkedMulBody.length), ...checkedMulBody],
+    [...encodeULEB128(checkedDivF64Body.length), ...checkedDivF64Body],
+  ];
+
   const watLines: string[] = [
     `(module ;; Manifest Direct WebAssembly Target (${mir.moduleName})`,
     `  (import "env" "print_i32" (func $print_i32 (param i32)))`,
     `  (import "env" "print_f64" (func $print_f64 (param f64)))`,
     `  (import "env" "print_i64" (func $print_i64 (param i64)))`,
     `  (memory (export "memory") 1)`,
+    `  ;; Internal checked arithmetic helpers: $__m_add_i64, $__m_sub_i64, $__m_mul_i64, $__m_div_f64 (trap on overflow/div0)`,
   ];
 
   mir.globals.forEach((g, idx) => {
@@ -156,39 +308,59 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
     watLines.push(`  (global $${g.name} (mut ${tName}) (${tName}.const 0))`);
   });
 
-  // Control stack tracks Wasm structured blocks ('if' | 'loop_break' | 'loop_cont')
-  type BlockFrame = 'other' | 'loop_break' | 'loop_cont';
+  // Pre-resolve all user function signatures so CallFunction return types never guess or fallback
+  const fnResolvedReturns = new Map<string, number | 0>();
+  const fnParamWasmTypesMap = new Map<string, number[]>();
 
   for (const fn of mir.functions) {
-    const paramWasmTypes: number[] = [];
+    const paramTypes: number[] = [];
     for (const p of fn.params) {
       const wt = mapWasmValType(p.type);
       if (wt === null) {
         return fail(
           `Parameter '${p.name}' in '${fn.name}' has type '${formatSemanticType(p.type)}' unsupported by direct WASM target`,
           p.span.line,
-          p.span.column
+          p.span.column,
+          'E_WASM_UNSUPPORTED_TYPE'
         );
       }
-      paramWasmTypes.push(wt);
+      paramTypes.push(wt);
     }
+    fnParamWasmTypesMap.set(fn.name, paramTypes);
 
-    let retWasmTypes: number[] = [];
-    if (fn.returnType.kind !== 'void' && fn.returnType.kind !== 'any') {
+    if (fn.returnType.kind === 'void') {
+      fnResolvedReturns.set(fn.name, 0);
+    } else if (fn.returnType.kind === 'any') {
+      const inferred = inferConcreteReturnFromBody(fn.body);
+      if (inferred === 'unsupported') {
+        return fail(
+          `Inferred return type of '${fn.name}' is unsupported by direct WASM target`,
+          fn.span.line,
+          fn.span.column,
+          'E_WASM_UNSUPPORTED_TYPE'
+        );
+      }
+      fnResolvedReturns.set(fn.name, inferred === null ? 0 : inferred);
+    } else {
       const rt = mapWasmValType(fn.returnType);
       if (rt === null) {
         return fail(
           `Return type '${formatSemanticType(fn.returnType)}' of '${fn.name}' is unsupported by direct WASM target`,
           fn.span.line,
-          fn.span.column
+          fn.span.column,
+          'E_WASM_UNSUPPORTED_TYPE'
         );
       }
-      retWasmTypes = [rt];
-    } else if (fn.returnType.kind === 'any') {
-      // Check if body returns a concrete numeric value
-      const retValType = inferConcreteReturnFromBody(fn.body);
-      if (retValType !== null) retWasmTypes = [retValType];
+      fnResolvedReturns.set(fn.name, rt);
     }
+  }
+
+  type BlockFrame = 'other' | 'loop_break' | 'loop_cont';
+
+  for (const fn of mir.functions) {
+    const paramWasmTypes = fnParamWasmTypesMap.get(fn.name)!;
+    const retValType = fnResolvedReturns.get(fn.name) ?? 0;
+    const retWasmTypes: number[] = retValType === 0 ? [] : [retValType];
 
     const typeIdx = typeEntries.length;
     typeEntries.push([
@@ -200,19 +372,34 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
     ]);
     fnTypeIndices.push(typeIdx);
 
-    // Local slots >= fn.params.length
+    // Local slots >= fn.params.length: NEVER fall back to WASM_I64
     const extraLocals: number[] = [];
     for (let i = fn.params.length; i < fn.locals.length; i++) {
-      const lt = mapWasmValType(fn.locals[i].type) ?? WASM_I64;
+      const loc = fn.locals[i];
+      const lt = mapWasmValType(loc.type);
+      if (lt === null) {
+        return fail(
+          `Local '${loc.name}' in '${fn.name}' has non-numeric type '${formatSemanticType(loc.type)}' unsupported by direct WASM target`,
+          loc.span.line,
+          loc.span.column,
+          'E_WASM_UNSUPPORTED_TYPE'
+        );
+      }
       extraLocals.push(lt);
     }
 
     const code: number[] = [];
     const blockStack: BlockFrame[] = [];
-    let unsupportedMsg: { msg: string; line: number; col: number } | null = null;
+    let unsupportedErr: { msg: string; line: number; col: number; code: string } | null = null;
+
+    const setErr = (msg: string, line: number, col: number, errCode = 'E_WASM_UNSUPPORTED_CONSTRUCT') => {
+      if (!unsupportedErr) {
+        unsupportedErr = { msg, line, col, code: errCode };
+      }
+    };
 
     const emitExpr = (expr: MIRExpr): number => {
-      if (unsupportedMsg) return WASM_I64;
+      if (unsupportedErr) return WASM_I64;
       switch (expr.kind) {
         case 'ConstInt':
           code.push(0x42, ...encodeSLEB128BigInt(expr.value)); // i64.const
@@ -224,30 +411,42 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
           code.push(0x41, ...encodeSLEB128BigInt(expr.value ? 1n : 0n)); // i32.const
           return WASM_I32;
         case 'ConstVoid':
-          return 0; // void value
+          return 0;
         case 'LoadLocal': {
           code.push(0x20, ...encodeULEB128(expr.slot)); // local.get
-          const slotT =
-            expr.slot < fn.params.length
-              ? paramWasmTypes[expr.slot]
-              : extraLocals[expr.slot - fn.params.length] ?? WASM_I64;
-          return slotT;
+          if (expr.slot < fn.params.length) {
+            return paramWasmTypes[expr.slot];
+          }
+          const extra = extraLocals[expr.slot - fn.params.length];
+          if (extra === undefined) {
+            setErr(`Local slot ${expr.slot} ('${expr.name}') missing type in WASM target`, expr.span.line, expr.span.column, 'E_WASM_INTERNAL');
+            return WASM_I64;
+          }
+          return extra;
         }
         case 'LoadGlobal': {
           code.push(0x23, ...encodeULEB128(expr.slot)); // global.get
-          return globalValTypes[expr.slot] ?? WASM_I64;
+          const gt = globalValTypes[expr.slot];
+          if (gt === undefined) {
+            setErr(`Global slot ${expr.slot} ('${expr.name}') missing in WASM target`, expr.span.line, expr.span.column, 'E_WASM_INTERNAL');
+            return WASM_I64;
+          }
+          return gt;
         }
         case 'Unary': {
-          const ot = emitExpr(expr.operand);
           if (expr.op === '-') {
-            if (ot === WASM_F64) {
+            if (expr.operand.type.kind === 'f64') {
+              emitExpr(expr.operand);
               code.push(0x9a); // f64.neg
               return WASM_F64;
             }
-            // 0 - operand for i64: use temp or i64.const -1 * operand
-            code.push(0x42, ...encodeSLEB128BigInt(-1n), 0x7e); // i64.const -1, i64.mul
+            // Checked i64 negation: 0 - operand via checked sub (traps on -i64::MIN)
+            code.push(0x42, 0x00); // i64.const 0
+            emitExpr(expr.operand);
+            code.push(0x10, ...encodeULEB128(FN_CHECKED_SUB_I64));
             return WASM_I64;
           }
+          emitExpr(expr.operand);
           code.push(0x45); // i32.eqz
           return WASM_I32;
         }
@@ -258,36 +457,34 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
             return WASM_F64;
           }
           if (expr.castKind === 'f64_to_i64') {
-            if (ot === WASM_F64) code.push(0xb0); // i64.trunc_f64_s
+            if (ot === WASM_F64) code.push(0xb0); // i64.trunc_f64_s (traps natively on NaN/Inf/overflow)
             return WASM_I64;
           }
-          unsupportedMsg = {
-            msg: `String conversion 'to_str' requires heap strings (use Manifest VM target)`,
-            line: expr.span.line,
-            col: expr.span.column,
-          };
+          setErr(
+            `String conversion 'to_str' requires heap strings (use Manifest VM target)`,
+            expr.span.line,
+            expr.span.column,
+            'E_WASM_UNSUPPORTED_TYPE'
+          );
           return WASM_I32;
         }
         case 'Binary': {
           if (expr.op === '&&') {
             emitExpr(expr.left);
-            code.push(0x04, WASM_I32); // if (result i32)
+            code.push(0x04, WASM_I32);
             blockStack.push('other');
             emitExpr(expr.right);
-            code.push(0x05); // else
-            code.push(0x41, 0x00); // i32.const 0
-            code.push(0x0b); // end
+            code.push(0x05, 0x41, 0x00, 0x0b);
             blockStack.pop();
             return WASM_I32;
           }
           if (expr.op === '||') {
             emitExpr(expr.left);
-            code.push(0x04, WASM_I32); // if (result i32)
+            code.push(0x04, WASM_I32);
             blockStack.push('other');
-            code.push(0x41, 0x01); // i32.const 1
-            code.push(0x05); // else
+            code.push(0x41, 0x01, 0x05);
             emitExpr(expr.right);
-            code.push(0x0b); // end
+            code.push(0x0b);
             blockStack.pop();
             return WASM_I32;
           }
@@ -297,19 +494,19 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
           if (lt === WASM_I64 && rt === WASM_I64) {
             switch (expr.op) {
               case '+':
-                code.push(0x7c);
+                code.push(0x10, ...encodeULEB128(FN_CHECKED_ADD_I64));
                 return WASM_I64;
               case '-':
-                code.push(0x7d);
+                code.push(0x10, ...encodeULEB128(FN_CHECKED_SUB_I64));
                 return WASM_I64;
               case '*':
-                code.push(0x7e);
+                code.push(0x10, ...encodeULEB128(FN_CHECKED_MUL_I64));
                 return WASM_I64;
               case '/':
-                code.push(0x7f); // i64.div_s (traps on / 0 and i64::MIN / -1!)
+                code.push(0x7f); // i64.div_s traps natively on /0 and MIN/-1
                 return WASM_I64;
               case '%':
-                code.push(0x81); // i64.rem_s
+                code.push(0x81); // i64.rem_s traps natively on %0
                 return WASM_I64;
               case '==':
                 code.push(0x51);
@@ -342,7 +539,7 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
                 code.push(0xa2);
                 return WASM_F64;
               case '/':
-                code.push(0xa3);
+                code.push(0x10, ...encodeULEB128(FN_CHECKED_DIV_F64));
                 return WASM_F64;
               case '==':
                 code.push(0x61);
@@ -373,42 +570,48 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
               return WASM_I32;
             }
           }
-          unsupportedMsg = {
-            msg: `Binary operator '${expr.op}' on non-numeric operands is unsupported in direct WASM target`,
-            line: expr.span.line,
-            col: expr.span.column,
-          };
+          setErr(
+            `Binary operator '${expr.op}' on operands unsupported in direct WASM target`,
+            expr.span.line,
+            expr.span.column
+          );
           return WASM_I32;
         }
         case 'CallFunction': {
           for (const a of expr.args) emitExpr(a);
           const calleeWasmIdx = fnIndices.get(expr.callee);
           if (calleeWasmIdx === undefined) {
-            unsupportedMsg = {
-              msg: `Unknown function '${expr.callee}' in WASM target`,
-              line: expr.span.line,
-              col: expr.span.column,
-            };
+            setErr(`Unknown function '${expr.callee}' in WASM target`, expr.span.line, expr.span.column);
             return WASM_I32;
           }
-          code.push(0x10, ...encodeULEB128(calleeWasmIdx)); // call
-          const calleeFn = mir.functions.find((f) => f.name === expr.callee);
-          if (!calleeFn || calleeFn.returnType.kind === 'void') {
-            return 0; // void
-          }
-          return mapWasmValType(calleeFn.returnType) ?? WASM_I64;
+          code.push(0x10, ...encodeULEB128(calleeWasmIdx));
+          return fnResolvedReturns.get(expr.callee) ?? 0;
         }
         case 'CallIntrinsic': {
+          if (expr.capability && expr.capability !== 'pure' && expr.capability !== 'none') {
+            if (mir.denies.some((d) => capabilityCovers(d, expr.capability))) {
+              setErr(`Capability '${expr.capability}' required by '${expr.symbol}' is explicitly denied`, expr.span.line, expr.span.column, 'E_WASM_CAPABILITY_DENIED');
+              return 0;
+            }
+            const implicitConsole = expr.capability === 'console' && mir.requires.length === 0;
+            const explicitlyRequired = mir.requires.some((r) => capabilityCovers(r, expr.capability));
+            if (!implicitConsole && !explicitlyRequired) {
+              setErr(`Intrinsic '${expr.symbol}' requires undeclared capability '${expr.capability}'`, expr.span.line, expr.span.column, 'E_WASM_CAPABILITY_REQUIRED');
+              return 0;
+            }
+          }
           if (expr.symbol === 'console.print') {
             for (const a of expr.args) {
               const at = emitExpr(a);
               if (at === WASM_I64) {
-                // Exact 64-bit integer output without lossy float conversion
                 code.push(0x10, ...encodeULEB128(IMPORT_PRINT_I64));
               } else if (at === WASM_F64) {
                 code.push(0x10, ...encodeULEB128(IMPORT_PRINT_F64));
               } else if (at === WASM_I32) {
                 code.push(0x10, ...encodeULEB128(IMPORT_PRINT_I32));
+              } else {
+                setErr(`Cannot print non-numeric argument on direct WASM target`, expr.span.line, expr.span.column);
+                return 0;
               }
             }
             return 0;
@@ -423,35 +626,46 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
             code.push(0x99); // f64.abs
             return WASM_F64;
           }
-          unsupportedMsg = {
-            msg: `Host/stdlib intrinsic '${expr.symbol}' requires the Manifest VM (.mbc) or Native target`,
-            line: expr.span.line,
-            col: expr.span.column,
-          };
+          if (expr.symbol === 'std::conv::to_f64' && expr.args.length === 1) {
+            emitExpr(expr.args[0]);
+            code.push(0xb9); // f64.convert_i64_s
+            return WASM_F64;
+          }
+          if (expr.symbol === 'std::conv::to_i64' && expr.args.length === 1) {
+            emitExpr(expr.args[0]);
+            code.push(0xb0); // i64.trunc_f64_s
+            return WASM_I64;
+          }
+          setErr(
+            `Host/stdlib intrinsic '${expr.symbol}' is not supported by direct WASM target (use Manifest VM .mbc or Native target)`,
+            expr.span.line,
+            expr.span.column,
+            'E_WASM_UNSUPPORTED_INTRINSIC'
+          );
           return 0;
         }
         default:
-          unsupportedMsg = {
-            msg: `Construct '${expr.kind}' requires heap runtime support (use Manifest VM target)`,
-            line: expr.span.line,
-            col: expr.span.column,
-          };
+          setErr(
+            `Construct '${expr.kind}' requires heap/runtime support unsupported in direct WASM target (use Manifest VM .mbc)`,
+            expr.span.line,
+            expr.span.column
+          );
           return 0;
       }
     };
 
     const emitStmts = (stmts: MIRStmt[]): void => {
       for (const s of stmts) {
-        if (unsupportedMsg) return;
+        if (unsupportedErr) return;
         switch (s.kind) {
           case 'StoreLocal': {
             emitExpr(s.value);
-            code.push(0x21, ...encodeULEB128(s.slot)); // local.set
+            code.push(0x21, ...encodeULEB128(s.slot));
             break;
           }
           case 'StoreGlobal': {
             emitExpr(s.value);
-            code.push(0x24, ...encodeULEB128(s.slot)); // global.set
+            code.push(0x24, ...encodeULEB128(s.slot));
             break;
           }
           case 'ExprStmt': {
@@ -463,21 +677,21 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
           }
           case 'If': {
             emitExpr(s.condition);
-            code.push(0x04, WASM_VOID_BLOCK); // if
+            code.push(0x04, WASM_VOID_BLOCK);
             blockStack.push('other');
             emitStmts(s.thenBranch);
             if (s.elseBranch.length > 0) {
-              code.push(0x05); // else
+              code.push(0x05);
               emitStmts(s.elseBranch);
             }
-            code.push(0x0b); // end
+            code.push(0x0b);
             blockStack.pop();
             break;
           }
           case 'While': {
-            code.push(0x02, WASM_VOID_BLOCK); // block $break
+            code.push(0x02, WASM_VOID_BLOCK);
             blockStack.push('loop_break');
-            code.push(0x03, WASM_VOID_BLOCK); // loop $cont
+            code.push(0x03, WASM_VOID_BLOCK);
             blockStack.push('loop_cont');
 
             emitExpr(s.condition);
@@ -487,103 +701,100 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
             emitStmts(s.body);
             code.push(0x0c, ...encodeULEB128(0)); // br 0 ($cont)
 
-            code.push(0x0b); // end loop
+            code.push(0x0b);
             blockStack.pop();
-            code.push(0x0b); // end block
+            code.push(0x0b);
             blockStack.pop();
             break;
           }
           case 'Break': {
             const depth = findRelativeDepth(blockStack, 'loop_break');
-            if (depth >= 0) code.push(0x0c, ...encodeULEB128(depth));
+            if (depth < 0) {
+              setErr(`'break' statement outside of loop in '${fn.name}'`, s.span.line, s.span.column, 'E_WASM_INVALID_CONTROL_FLOW');
+              break;
+            }
+            code.push(0x0c, ...encodeULEB128(depth));
             break;
           }
           case 'Continue': {
             const depth = findRelativeDepth(blockStack, 'loop_cont');
-            if (depth >= 0) code.push(0x0c, ...encodeULEB128(depth));
+            if (depth < 0) {
+              setErr(`'continue' statement outside of loop in '${fn.name}'`, s.span.line, s.span.column, 'E_WASM_INVALID_CONTROL_FLOW');
+              break;
+            }
+            code.push(0x0c, ...encodeULEB128(depth));
             break;
           }
           case 'Return': {
             if (s.value && retWasmTypes.length > 0) {
               emitExpr(s.value);
             }
-            code.push(0x0f); // return
+            code.push(0x0f);
             break;
           }
           case 'Match': {
             const st = emitExpr(s.subject);
-            code.push(0x21, ...encodeULEB128(s.tempSlot)); // local.set tempSlot
-            code.push(0x02, WASM_VOID_BLOCK); // block $match_exit
+            code.push(0x21, ...encodeULEB128(s.tempSlot));
+            code.push(0x02, WASM_VOID_BLOCK);
             blockStack.push('other');
             for (const arm of s.arms) {
               if (arm.pattern.kind === 'Wildcard') {
                 emitStmts(arm.body);
-                code.push(0x0c, ...encodeULEB128(0)); // br $match_exit
+                code.push(0x0c, ...encodeULEB128(0));
               } else if (arm.pattern.kind === 'Literal') {
                 code.push(0x20, ...encodeULEB128(s.tempSlot));
                 if (arm.pattern.litKind === 'i64' && st === WASM_I64) {
-                  code.push(0x42, ...encodeSLEB128BigInt(arm.pattern.value as bigint), 0x51);
+                  code.push(0x42, ...encodeSLEB128BigInt(BigInt(arm.pattern.value as any)), 0x51);
                 } else if (arm.pattern.litKind === 'bool' && st === WASM_I32) {
                   code.push(0x41, (arm.pattern.value as boolean) ? 1 : 0, 0x46);
                 } else {
-                  unsupportedMsg = {
-                    msg: `Match pattern '${arm.pattern.litKind}' unsupported in direct WASM target`,
-                    line: arm.span.line,
-                    col: arm.span.column,
-                  };
+                  setErr(`Match pattern '${arm.pattern.litKind}' unsupported in direct WASM target`, arm.span.line, arm.span.column);
                   break;
                 }
-                code.push(0x04, WASM_VOID_BLOCK); // if matched
+                code.push(0x04, WASM_VOID_BLOCK);
                 blockStack.push('other');
                 emitStmts(arm.body);
-                code.push(0x0c, ...encodeULEB128(1)); // br $match_exit
-                code.push(0x0b); // end if
+                code.push(0x0c, ...encodeULEB128(1));
+                code.push(0x0b);
                 blockStack.pop();
               } else {
-                unsupportedMsg = {
-                  msg: `Enum variant pattern matching requires the Manifest VM (.mbc) target`,
-                  line: arm.span.line,
-                  col: arm.span.column,
-                };
+                setErr(`Enum variant pattern matching requires Manifest VM (.mbc)`, arm.span.line, arm.span.column);
                 break;
               }
             }
-            code.push(0x0b); // end block $match_exit
+            code.push(0x0b);
             blockStack.pop();
             break;
           }
           default:
-            unsupportedMsg = {
-              msg: `Statement '${s.kind}' requires heap runtime support (use Manifest VM target)`,
-              line: s.span.line,
-              col: s.span.column,
-            };
+            setErr(
+              `Statement '${s.kind}' requires heap runtime support (use Manifest VM .mbc target)`,
+              s.span.line,
+              s.span.column
+            );
             break;
         }
       }
     };
 
-    // If `__init__` exists and this is the entry function, call `__init__` first!
     const initWasmIdx = fnIndices.get('__init__');
     if (fn.isEntry && initWasmIdx !== undefined && fn.name !== '__init__') {
       code.push(0x10, ...encodeULEB128(initWasmIdx));
     }
 
     emitStmts(fn.body);
-    if (unsupportedMsg) {
-      const errInfo: { msg: string; line: number; col: number } = unsupportedMsg;
-      return fail(errInfo.msg, errInfo.line, errInfo.col);
+    if (unsupportedErr) {
+      const errInfo: { msg: string; line: number; col: number; code: string } = unsupportedErr;
+      return fail(errInfo.msg, errInfo.line, errInfo.col, errInfo.code);
     }
 
-    // Ensure Wasm stack has default value at function fallthrough if function returns a value
     if (retWasmTypes.length === 1) {
       if (retWasmTypes[0] === WASM_I64) code.push(0x42, 0x00);
       else if (retWasmTypes[0] === WASM_F64) code.push(0x44, ...encodeF64LE(0));
       else code.push(0x41, 0x00);
     }
-    code.push(0x0b); // end of function
+    code.push(0x0b);
 
-    // Encode locals vector: each local as (1, valtype)
     const localDecls: number[] = [...encodeULEB128(extraLocals.length)];
     for (const lt of extraLocals) {
       localDecls.push(0x01, lt);
@@ -600,7 +811,7 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
         ? ` (result ${retWasmTypes[0] === WASM_I64 ? 'i64' : retWasmTypes[0] === WASM_F64 ? 'f64' : 'i32'})`
         : '';
     watLines.push(
-      `  (func $${fn.name}${fn.exported || fn.isEntry ? ` (export "${fn.isEntry && fn.name === '__script__' ? 'main' : fn.name}")` : ''} ${watParams}${watResult} ;; ${code.length} bytes of Wasm ops)`
+      `  (func $${fn.name}${fn.exported || fn.isEntry ? ` (export "${fn.isEntry && fn.name === '__script__' ? 'main' : fn.name}")` : ''} ${watParams}${watResult} ;; ${code.length} bytes)`
     );
   }
   watLines.push(`)`);
@@ -613,7 +824,7 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
   for (const te of typeEntries) secTypePayload.push(...te);
   out.push(...encodeSection(1, secTypePayload));
 
-  // Section 2: Import (env.print_i32, env.print_f64, env.print_i64)
+  // Section 2: Import
   const importsList: number[][] = [
     [...encodeStr('env'), ...encodeStr('print_i32'), 0x00, ...encodeULEB128(0)],
     [...encodeStr('env'), ...encodeStr('print_f64'), 0x00, ...encodeULEB128(1)],
@@ -628,14 +839,14 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
   for (const ti of fnTypeIndices) secFuncPayload.push(...encodeULEB128(ti));
   out.push(...encodeSection(3, secFuncPayload));
 
-  // Section 5: Memory (1 page = 64 KiB)
+  // Section 5: Memory (1 page)
   out.push(...encodeSection(5, [0x01, 0x00, 0x01]));
 
   // Section 6: Global
   if (globalValTypes.length > 0) {
     const secGlobPayload: number[] = [...encodeULEB128(globalValTypes.length)];
     for (const gt of globalValTypes) {
-      secGlobPayload.push(gt, 0x01); // mutable
+      secGlobPayload.push(gt, 0x01);
       if (gt === WASM_I64) secGlobPayload.push(0x42, 0x00, 0x0b);
       else if (gt === WASM_F64) secGlobPayload.push(0x44, ...encodeF64LE(0), 0x0b);
       else secGlobPayload.push(0x41, 0x00, 0x0b);
@@ -647,7 +858,7 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
   const exportsPayload: number[][] = [[...encodeStr('memory'), 0x02, 0x00]];
   const exportedNames = new Set<string>(['memory']);
   mir.functions.forEach((fn, idx) => {
-    const wasmFnIdx = IMPORT_COUNT + idx;
+    const wasmFnIdx = USER_FN_BASE + idx;
     if (fn.isEntry && !exportedNames.has('main')) {
       exportsPayload.push([...encodeStr('main'), 0x00, ...encodeULEB128(wasmFnIdx)]);
       exportedNames.add('main');
@@ -666,14 +877,42 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
   for (const fb of fnBodies) secCodePayload.push(...fb);
   out.push(...encodeSection(10, secCodePayload));
 
+  // Custom "name" section (section id = 0) for module & function debug names
+  const fnNamesEntries: Array<[number, string]> = [
+    [0, 'env.print_i32'],
+    [1, 'env.print_f64'],
+    [2, 'env.print_i64'],
+    [3, '__m_add_i64'],
+    [4, '__m_sub_i64'],
+    [5, '__m_mul_i64'],
+    [6, '__m_div_f64'],
+  ];
+  mir.functions.forEach((fn, idx) => {
+    fnNamesEntries.push([USER_FN_BASE + idx, fn.name]);
+  });
+  const fnNamesSubPayload: number[] = [...encodeULEB128(fnNamesEntries.length)];
+  for (const [idx, nm] of fnNamesEntries) {
+    fnNamesSubPayload.push(...encodeULEB128(idx), ...encodeStr(nm));
+  }
+  const modNameBytes = encodeStr(mir.moduleName);
+  const customNamePayload: number[] = [
+    ...encodeStr('name'),
+    0x00, ...encodeULEB128(modNameBytes.length), ...modNameBytes, // module name subsection
+    0x01, ...encodeULEB128(fnNamesSubPayload.length), ...fnNamesSubPayload, // function names subsection
+  ];
+  out.push(...encodeSection(0, customNamePayload));
+
   const wasmBytes = new Uint8Array(out);
-  const validated = typeof WebAssembly !== 'undefined' ? WebAssembly.validate(wasmBytes as BufferSource) : true;
+  const validated = typeof WebAssembly !== 'undefined' ? WebAssembly.validate(wasmBytes as BufferSource) : false;
 
   if (!validated) {
     diagnostics.push({
       code: 'E_WASM_VALIDATION_FAILED',
       severity: 'error',
-      message: 'Emitted WebAssembly module failed WebAssembly.validate()',
+      message:
+        typeof WebAssembly === 'undefined'
+          ? 'WebAssembly runtime is unavailable in this environment to validate .wasm binary'
+          : 'Emitted WebAssembly module failed WebAssembly.validate()',
       line: 1,
       column: 1,
     });
@@ -698,14 +937,17 @@ function findRelativeDepth(stack: Array<'other' | 'loop_break' | 'loop_cont'>, t
   return -1;
 }
 
-function inferConcreteReturnFromBody(stmts: MIRStmt[]): number | null {
+function inferConcreteReturnFromBody(stmts: MIRStmt[]): number | null | 'unsupported' {
   for (const s of stmts) {
     if (s.kind === 'Return' && s.value) {
-      return mapWasmValType(s.value.type);
+      const wt = mapWasmValType(s.value.type);
+      return wt === null ? 'unsupported' : wt;
     }
     if (s.kind === 'If') {
-      const t = inferConcreteReturnFromBody(s.thenBranch) ?? inferConcreteReturnFromBody(s.elseBranch);
+      const t = inferConcreteReturnFromBody(s.thenBranch);
       if (t !== null) return t;
+      const e = inferConcreteReturnFromBody(s.elseBranch);
+      if (e !== null) return e;
     }
   }
   return null;

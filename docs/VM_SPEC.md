@@ -77,16 +77,23 @@ Every runtime `VmTrap` resolves the nearest `DEBUG_MAP` entry `(fn_idx, code_off
 
 ---
 
-## 4. Capability Enforcement in the VM
+## 4. Capability & Host Provider Enforcement in the VM
 
-Even if an external caller crafts a custom `.mbc` file bypassing the TypeScript compiler, `mvm-core` enforces two independent barriers:
-1. **Load-Time Verification (`verifier.rs`)**: Rejects any `.mbc` module where `requires` and `denies` overlap or where `IMPORT_TABLE` references a capability forbidden by `denies`.
-2. **Runtime Dispatch Gate (`CapabilityPolicy::check_invocation`)**: On every `HOST_CALL(imp_idx)`, `mvm-core` verifies that `imp.capability`:
+Even if an external caller crafts a custom `.mbc` file bypassing the TypeScript or Rust compiler frontend, `mvm-core` and `manifest-core/src/bytecode/mbc-reader.ts` enforce three independent barriers:
+1. **Load-Time Verification (`verifier.rs` & `verifyMbcBytes`)**:
+   - Rejects any `.mbc` module where `requires` or `provides` hierarchically overlaps `denies`, or where `IMPORT_TABLE` references a capability forbidden by `denies`.
+   - Validates every `IMPORT_TABLE` entry (`symbol`, `capability`, `arity`, `hasReturn`) against `HostProviderRegistry`, rejecting unknown symbols, spoofed capabilities, wrong arities, or mismatched return contracts (`E_MVM_VERIFY_FAILED`).
+2. **Runtime Dispatch Gate (`CapabilityPolicy` & `HostProviderRegistry::checkCapabilityAccess`)**: On every `HOST_CALL(imp_idx)`, the VM verifies that `imp.capability`:
    - Is `'pure'`, **OR**
-   - Is NOT matched by module `denies`, **AND**
-   - Is covered by module `requires` (if `requires` is non-empty), **AND**
-   - Was explicitly granted by the host environment in `granted_capabilities`!
-   If any check fails, execution immediately halts with `VmTrapKind::CapabilityDenied` before invoking `host.invoke(...)`.
+   - Is NOT covered by module `denies`, **AND**
+   - Is covered by module `requires` (`requires.length === 0` implicitly permits only non-denied `'console'`; `provides` NEVER grants or substitutes for `requires`), **AND**
+   - Was explicitly granted by the host environment in `granted_capabilities` (hierarchical dot-segment matching only: `fs` covers `fs.read`/`fs.write`; `fs.write` does not cover `fs.read`).
+   If any check fails, execution immediately halts with `VmTrapKind::CapabilityDenied` / `E_MVM_CAPABILITY_DENIED` before invoking the host provider.
+3. **Host Provider Schema, Path & Quota Enforcement (`host-providers.ts` & `host.rs`)**:
+   - Validates argument types and return contracts on every invocation (`E_MVM_HOST_ARG_TYPE` / `E_MVM_HOST_RETURN_TYPE`).
+   - Enforces per-run call and payload byte quotas per provider (`E_MVM_HOST_QUOTA`).
+   - Rejects empty paths, NUL bytes, leading `/` or `\`, drive prefixes (`C:`), and `..` traversal in `fs.*` calls (`E_MVM_HOST_UNSAFE_PATH`).
+   - Returns explicit `E_MVM_PROVIDER_UNAVAILABLE` when `net.get` or `db.query` lacks a configured host adapter (never synthetic empty rows or `200 OK` mocks).
 
 ---
 

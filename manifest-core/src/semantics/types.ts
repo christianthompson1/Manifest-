@@ -293,6 +293,13 @@ export const STD_INTRINSICS: StdIntrinsicSpec[] = [
     capability: 'fs.write',
   },
   {
+    symbol: 'fs.exists',
+    aliases: ['fs.exists', 'std::fs::exists'],
+    params: [T_STR],
+    returnType: T_BOOL,
+    capability: 'fs.read',
+  },
+  {
     symbol: 'net.get',
     aliases: ['net.get', 'std::net::get', 'fetch'],
     params: [T_STR],

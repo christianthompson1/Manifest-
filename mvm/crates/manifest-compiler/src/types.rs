@@ -338,6 +338,7 @@ pub fn intrinsic_params(spec: &StdIntrinsicSpec) -> Vec<SemanticType> {
         | "std::str::lower"
         | "std::str::trim"
         | "fs.read_text"
+        | "fs.exists"
         | "net.get"
         | "db.query"
         | "crypto.hash" => vec![SemanticType::Str],
@@ -365,7 +366,7 @@ pub fn intrinsic_return_type(spec: &StdIntrinsicSpec) -> SemanticType {
         | "std::math::max"
         | "std::str::len"
         | "time.now" => SemanticType::I64,
-        "std::str::contains" | "fs.write_text" => SemanticType::Bool,
+        "std::str::contains" | "fs.write_text" | "fs.exists" => SemanticType::Bool,
         _ => SemanticType::Any,
     }
 }
@@ -478,6 +479,12 @@ pub const STD_INTRINSICS: &[StdIntrinsicSpec] = &[
         aliases: &["fs.write_text", "std::fs::write_text"],
         variadic_any: false,
         capability: "fs.write",
+    },
+    StdIntrinsicSpec {
+        symbol: "fs.exists",
+        aliases: &["fs.exists", "std::fs::exists"],
+        variadic_any: false,
+        capability: "fs.read",
     },
     StdIntrinsicSpec {
         symbol: "net.get",

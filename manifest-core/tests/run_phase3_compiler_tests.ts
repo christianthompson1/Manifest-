@@ -236,12 +236,12 @@ fn main() -> i64 effects(console) {
   // TEST 6: Multi-Target Boundary Diagnostics
   console.log('\n6. Multi-Target Compiler Boundaries');
 
-  const plannedRes = await compileManifestV1('module test_planned;\nfn main() -> i64 { return 0; }', {
+  const evmFloatRes = await compileManifestV1('module test_evm_float;\nfn main() -> f64 { return 1.5; }', {
     target: 'evm-solidity',
   });
   assert(
-    !plannedRes.success && plannedRes.diagnostics.some((d) => d.code === 'E_TARGET_PLANNED'),
-    '6.1 Planned compiler target (EVM Solidity) produces explicit E_TARGET_PLANNED diagnostic'
+    !evmFloatRes.success && evmFloatRes.diagnostics.some((d) => d.code === 'E_EVM_UNSUPPORTED_FLOAT'),
+    '6.1 EVM Solidity target produces explicit E_EVM_UNSUPPORTED_FLOAT diagnostic on f64 constructs'
   );
 
   console.log(`\nPhase 3 Suite Complete: ${passed} passed, ${failed} failed.\n`);

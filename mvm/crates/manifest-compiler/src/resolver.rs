@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
+use crate::capabilities::audit_module_graph_capabilities;
 use crate::diagnostic::Diagnostic;
 use crate::parser_beg::parse_beginner_module;
 use crate::parser_pro::parse_professional_module;
@@ -528,7 +529,49 @@ pub fn resolve_module_graph(
     }
     merged_top_level_stmts.extend(entry_renamer.rewrite_block_stmts(&entry_mod.top_level_stmts, true));
 
+    let mut ordered_mods: Vec<SemanticModule> = Vec::with_capacity(ordered_indices.len());
+    for &idx in &ordered_indices {
+        ordered_mods.push(parsed_modules[idx].clone());
+    }
+    diagnostics.extend(audit_module_graph_capabilities(&ordered_mods));
+
+    let mut seen_denies: HashSet<String> = entry_mod
+        .capabilities
+        .denies
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    let mut merged_denies = entry_mod.capabilities.denies.clone();
+    let mut seen_provides: HashSet<String> = entry_mod
+        .capabilities
+        .provides
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    let mut merged_provides = entry_mod.capabilities.provides.clone();
+
+    for dep in &ordered_mods {
+        if dep.module_name == entry_mod.module_name {
+            continue;
+        }
+        for d in &dep.capabilities.denies {
+            if seen_denies.insert(d.name.clone()) {
+                merged_denies.push(d.clone());
+            }
+        }
+        for p in &dep.capabilities.provides {
+            if seen_provides.insert(p.name.clone()) {
+                merged_provides.push(p.clone());
+            }
+        }
+    }
+
     let merged_module = SemanticModule {
+        capabilities: CapabilityBlock {
+            requires: entry_mod.capabilities.requires.clone(),
+            provides: merged_provides,
+            denies: merged_denies,
+        },
         structs: merged_structs,
         enums: merged_enums,
         constants: merged_constants,

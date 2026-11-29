@@ -1,6 +1,6 @@
-import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import vm from 'node:vm';
 import { SyntaxProfile } from './core/profile.ts';
 import { migrateV0ToV1 } from './migration/v0-to-v1-migrator.ts';
 import {
@@ -9,6 +9,15 @@ import {
   runManifestOnRustMvm,
 } from './pipeline.ts';
 import { COMPILER_TARGETS, resolveCompilerTarget } from './targets/target-registry.ts';
+import { buildEvmSolidityTarget } from './targets/evm-solidity-target.ts';
+import { compileAndRunEvmNode, compileSolidityWithSolc } from './targets/evm-toolchain.ts';
+import { buildTonTactTarget } from './targets/ton-tact-target.ts';
+import { compileAndRunTonNode, compileTactInMemory } from './targets/ton-toolchain.ts';
+import { compileMoveNode, detectMoveToolchain } from './targets/move-toolchain.ts';
+import { compileAndRunNativeNode, detectHostRustc } from './targets/native-toolchain.ts';
+import { detectSolanaSbfToolchain } from './solana/solana-node-toolchain.ts';
+import { parseSolanaProgramSource } from './solana/solana-program-parser.ts';
+import { SolanaSimulator } from './solana/solana-simulator.ts';
 import { disassembleMbcInRustVm, executeMbcInRustVm, verifyMbcInRustVm } from './vm/mvm-runner.ts';
 import { PackageManager, OFFICIAL_PACKAGE_REGISTRY } from './package/package-manager.ts';
 
@@ -66,25 +75,13 @@ function loadWorkspaceFiles(entryFile: string): Record<string, string> {
   return files;
 }
 
-function detectHostRustc(): string | null {
-  for (const bin of ['/usr/local/bin/rustc', 'rustc']) {
-    try {
-      const out = execFileSync(bin, ['--version'], { encoding: 'utf-8' }).trim();
-      if (out.startsWith('rustc')) return bin;
-    } catch {
-      // continue
-    }
-  }
-  return null;
-}
-
 function printUsage(): void {
   console.log(`Manifest Language Toolchain CLI v1.0
 
 Usage:
   manifest check <file.manifest> [--profile beginner|professional]
-  manifest build <file.manifest> [--target mvm|web-js|wasm|native|solana-sbf] [--out <dir>]
-  manifest run <file.manifest|file.mbc> [--target mvm|wasm|native|web-js] [--allow console,fs.read,...]
+  manifest build <file.manifest> [--target mvm|web-js|wasm|native|solana-sbf|evm-solidity|move|ton-tact] [--out <dir>]
+  manifest run <file.manifest|file.mbc> [--target mvm|web-js|wasm|native|solana-sbf|evm-solidity|move|ton-tact] [--allow console,...]
   manifest ir <file.manifest>
   manifest bytecode <file.manifest> [--out <file.mbc>]
   manifest disassemble <file.manifest|file.mbc>
@@ -124,7 +121,6 @@ async function main(): Promise<void> {
   let command = rawArgs[0];
   let restArgs = rawArgs.slice(1);
 
-  // Backward compatibility: `tsx manifest-core/src/cli.ts <file.manifest>`
   if (!knownCommands.has(command) && fs.existsSync(command)) {
     restArgs = [command, ...restArgs];
     command = 'run';
@@ -164,7 +160,6 @@ async function main(): Promise<void> {
       console.log('Package verification succeeded: manifest.toml and manifest.lock are consistent.');
       return;
     }
-    // Default: package list
     const tomlPath = path.resolve('manifest.toml');
     if (!fs.existsSync(tomlPath)) {
       console.log('Available Official Standard Packages:');
@@ -233,11 +228,31 @@ async function main(): Promise<void> {
   }
 
   if (command === 'targets') {
-    const rustcBin = detectHostRustc();
+    const rustcProbe = detectHostRustc();
+    const moveProbe = detectMoveToolchain();
+    const solProbe = detectSolanaSbfToolchain();
+
     console.log('Manifest v1.0 Compiler Targets:\n');
     for (const t of COMPILER_TARGETS) {
-      const effectiveStatus =
-        t.id === 'native' && rustcBin ? 'available (host rustc detected)' : t.status;
+      let effectiveStatus: string = `${t.status} (supportLevel=${t.supportLevel})`;
+      if (t.id === 'native') {
+        effectiveStatus = rustcProbe.available
+          ? `available (${rustcProbe.version})`
+          : 'requires-toolchain (host rustc missing; source-only)';
+      } else if (t.id === 'move') {
+        effectiveStatus = moveProbe.availableCli
+          ? `available (${moveProbe.availableCli})`
+          : 'requires-toolchain (aptos/move/sui CLI missing; source-only)';
+      } else if (t.id === 'solana-sbf') {
+        effectiveStatus =
+          solProbe.anchorAvailable || solProbe.cargoBuildSbfAvailable
+            ? `available-with-limitations (Anchor/SBF CLI detected)`
+            : 'available-with-limitations (Anchor+IDL+LiteSVM SysProg; host anchor/cargo-build-sbf missing)';
+      } else if (t.id === 'evm-solidity') {
+        effectiveStatus = 'available-with-limitations (solc + @ethereumjs/evm bundled)';
+      } else if (t.id === 'ton-tact') {
+        effectiveStatus = 'available-with-limitations (@tact-lang/compiler + @ton/sandbox bundled)';
+      }
       console.log(`  ${t.id.padEnd(14)} ${t.name.padEnd(24)} [${effectiveStatus}]`);
       console.log(`                 Artifacts: ${t.artifactExtensions.join(', ') || '(native binary)'}`);
       console.log(`                 ${t.description}`);
@@ -375,12 +390,17 @@ async function main(): Promise<void> {
       }
       process.exit(1);
     }
+
     const outDir = path.resolve(flags.out || 'build');
     fs.mkdirSync(outDir, { recursive: true });
 
     for (const art of build.artifacts) {
-      const baseName = path.basename(art.filename);
-      const dest = path.join(outDir, baseName);
+      const rel =
+        targetSpec.id === 'move'
+          ? art.filename.replace(/^build\//, '')
+          : path.basename(art.filename);
+      const dest = path.join(outDir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
       if (art.isBinary && art.bytes) {
         fs.writeFileSync(dest, art.bytes);
       } else if (art.text !== undefined) {
@@ -389,17 +409,68 @@ async function main(): Promise<void> {
       console.log(`Emitted ${dest}`);
     }
 
-    if (targetSpec.id === 'native' && build.rustCode) {
-      const rustcBin = detectHostRustc();
-      if (rustcBin) {
-        const rsFile = path.join(outDir, path.basename(file, '.manifest') + '.rs');
-        const binFile = path.join(outDir, path.basename(file, '.manifest'));
-        fs.writeFileSync(rsFile, build.rustCode, 'utf-8');
-        execFileSync(rustcBin, ['-O', rsFile, '-o', binFile], { stdio: 'inherit' });
-        console.log(`Compiled native executable via ${rustcBin}: ${binFile}`);
+    if (targetSpec.id === 'native' && build.mir) {
+      const binFile = path.join(outDir, path.basename(file, '.manifest'));
+      const natRes = compileAndRunNativeNode(build.mir, { outBinaryPath: binFile, execute: false });
+      if (!natRes.binaryCompiled) {
+        console.log(`Note: ${natRes.error || 'Host rustc not found; emitted standalone Rust source only.'}`);
       } else {
-        console.log(`Note: Host rustc not found on PATH; emitted standalone Rust source only.`);
+        console.log(`Compiled native executable via ${natRes.toolchainVersion}: ${binFile} (${natRes.binarySizeBytes} bytes)`);
       }
+    }
+
+    if (targetSpec.id === 'evm-solidity' && build.mir) {
+      const solBuild = buildEvmSolidityTarget(build.mir);
+      const evmRes = compileSolidityWithSolc(solBuild);
+      if (!evmRes.success || !evmRes.bytecodeHex) {
+        for (const d of evmRes.diagnostics) {
+          console.error(`[${d.code}] ${d.message}`);
+        }
+        process.exit(1);
+      }
+      const base = solBuild.contractName;
+      fs.writeFileSync(path.join(outDir, `${base}.abi.json`), JSON.stringify(evmRes.abi || [], null, 2), 'utf-8');
+      fs.writeFileSync(path.join(outDir, `${base}.bin`), evmRes.bytecodeHex, 'utf-8');
+      if (evmRes.deployedBytecodeHex) {
+        fs.writeFileSync(path.join(outDir, `${base}.deployed.bin`), evmRes.deployedBytecodeHex, 'utf-8');
+      }
+      console.log(`Compiled Solidity via solc (${evmRes.compileStatus}/${evmRes.validationStatus}): ${base}.bin`);
+    }
+
+    if (targetSpec.id === 'ton-tact' && build.mir) {
+      const tactBuild = buildTonTactTarget(build.mir);
+      const tonRes = await compileTactInMemory(tactBuild);
+      if (!tonRes.success || !tonRes.codeBoc) {
+        for (const d of tonRes.diagnostics) {
+          console.error(`[${d.code}] ${d.message}`);
+        }
+        process.exit(1);
+      }
+      const base = tactBuild.contractName;
+      fs.writeFileSync(path.join(outDir, `${base}.code.boc`), tonRes.codeBoc);
+      if (tonRes.abiJson) {
+        fs.writeFileSync(path.join(outDir, `${base}.abi.json`), tonRes.abiJson, 'utf-8');
+      }
+      if (tonRes.funcCode) {
+        fs.writeFileSync(path.join(outDir, `${base}.code.fc`), tonRes.funcCode, 'utf-8');
+      }
+      console.log(`Compiled Tact via @tact-lang/compiler (${tonRes.compileStatus}/${tonRes.validationStatus}): ${base}.code.boc (${tonRes.codeBoc.length} bytes)`);
+    }
+
+    if (targetSpec.id === 'move' && build.mir) {
+      const mvRes = compileMoveNode(build.mir);
+      if (!mvRes.success) {
+        for (const d of mvRes.diagnostics) {
+          console.error(`[${d.code}] ${d.message}`);
+        }
+        process.exit(1);
+      }
+      console.log(`[Move Toolchain] ${mvRes.compileStatus} / ${mvRes.validationStatus}: ${mvRes.reason}`);
+    }
+
+    if (targetSpec.id === 'solana-sbf') {
+      const solProbe = detectSolanaSbfToolchain();
+      console.log(`[Solana Toolchain] ${solProbe.compileStatus} / ${solProbe.validationStatus}: ${solProbe.details}`);
     }
     return;
   }
@@ -421,6 +492,47 @@ async function main(): Promise<void> {
 
     const source = fs.readFileSync(file, 'utf-8');
     const targetSpec = resolveCompilerTarget(flags.target || 'mvm');
+
+    if (targetSpec.id === 'web-js') {
+      const build = await compileManifestV1(source, {
+        target: 'web-js',
+        profile: flags.profile,
+        entryFile: path.basename(file),
+        files: loadWorkspaceFiles(file),
+      });
+      if (!build.success || !build.jsCode) {
+        for (const d of build.diagnostics) console.error(`[${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      const logs: string[] = [];
+      const esmStripped = build.jsCode
+        .replace(/export\s+function\s+__runManifestModule/g, 'function __runManifestModule')
+        .replace(/export\s+default\s+__runManifestModule\s*;?/g, '');
+      const scriptSrc = `${esmStripped}\n__runManifestModule({ onOutput: (m) => __hostOut(String(m)) });`;
+      const ctx = vm.createContext({
+        __hostOut: (s: string) => logs.push(s),
+        console: { log: (s: unknown) => logs.push(String(s)), error: (s: unknown) => logs.push(String(s)) },
+        Math,
+        Date,
+        Map,
+        Array,
+        String,
+        Number,
+        Boolean,
+        BigInt,
+        Object,
+        JSON,
+        Error,
+        TextEncoder,
+        crypto: globalThis.crypto,
+      });
+      const res = vm.runInContext(scriptSrc, ctx, { timeout: 5000 });
+      for (const l of logs) console.log(l);
+      if (res && typeof res.returnValue !== 'undefined') {
+        console.log(`=> ${String(res.returnValue)}`);
+      }
+      return;
+    }
 
     if (targetSpec.id === 'wasm') {
       const build = await compileManifestV1(source, {
@@ -449,29 +561,114 @@ async function main(): Promise<void> {
     }
 
     if (targetSpec.id === 'native') {
-      const rustcBin = detectHostRustc();
-      if (!rustcBin) {
-        console.error('Native execution requires host rustc toolchain.');
-        process.exit(1);
-      }
-      const build = await compileManifestV1(source, {
-        target: 'native',
+      const check = await checkManifestSource(source, {
         profile: flags.profile,
         entryFile: path.basename(file),
         files: loadWorkspaceFiles(file),
       });
-      if (!build.success || !build.rustCode) {
+      if (!check.ok || !check.mir) {
+        for (const d of check.diagnostics) console.error(`[${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      const natRes = compileAndRunNativeNode(check.mir, { execute: true });
+      if (!natRes.binaryCompiled) {
+        console.error(`Native execution unavailable: ${natRes.error || 'Host rustc not found on PATH.'}`);
+        process.exit(1);
+      }
+      if (natRes.stdout) process.stdout.write(natRes.stdout);
+      if (!natRes.success) {
+        console.error(`Native execution failed (exit ${natRes.exitCode}): ${natRes.error || ''}`);
+        process.exit(1);
+      }
+      return;
+    }
+
+    if (targetSpec.id === 'evm-solidity') {
+      const check = await checkManifestSource(source, {
+        profile: flags.profile,
+        entryFile: path.basename(file),
+        files: loadWorkspaceFiles(file),
+      });
+      if (!check.ok || !check.mir) {
+        for (const d of check.diagnostics) console.error(`[${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      const evmRes = await compileAndRunEvmNode(check.mir, { execute: true });
+      for (const l of evmRes.logs) console.log(l);
+      if (!evmRes.success || evmRes.reverted) {
+        for (const d of evmRes.diagnostics) {
+          if (d.severity === 'error') console.error(`[${d.code}] ${d.message}`);
+        }
+        if (evmRes.revertReason) console.error(`EVM Revert: ${evmRes.revertReason}`);
+        process.exit(1);
+      }
+      console.log(`=> ${evmRes.returnValue} [EVM contract=${evmRes.contractAddress}, gas=${evmRes.gasUsed}]`);
+      return;
+    }
+
+    if (targetSpec.id === 'ton-tact') {
+      const check = await checkManifestSource(source, {
+        profile: flags.profile,
+        entryFile: path.basename(file),
+        files: loadWorkspaceFiles(file),
+      });
+      if (!check.ok || !check.mir) {
+        for (const d of check.diagnostics) console.error(`[${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      const tonRes = await compileAndRunTonNode(check.mir, { execute: true });
+      for (const l of tonRes.debugLogs) console.log(l);
+      if (!tonRes.success || tonRes.aborted) {
+        for (const d of tonRes.diagnostics) {
+          if (d.severity === 'error') console.error(`[${d.code}] ${d.message}`);
+        }
+        if (tonRes.abortReason) console.error(`TVM Abort: ${tonRes.abortReason}`);
+        process.exit(1);
+      }
+      console.log(`=> ${tonRes.returnValue} [TON contract=${tonRes.contractAddress}, gas=${tonRes.gasUsed}, exit=${tonRes.tvmExitCode}]`);
+      return;
+    }
+
+    if (targetSpec.id === 'move') {
+      const check = await checkManifestSource(source, {
+        profile: flags.profile,
+        entryFile: path.basename(file),
+        files: loadWorkspaceFiles(file),
+      });
+      if (!check.ok || !check.mir) {
+        for (const d of check.diagnostics) console.error(`[${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      const mvRes = compileMoveNode(check.mir);
+      console.error(`Move execution unavailable (${mvRes.executionStatus}): ${mvRes.reason}`);
+      process.exit(1);
+    }
+
+    if (targetSpec.id === 'solana-sbf') {
+      const build = await compileManifestV1(source, {
+        target: 'solana-sbf',
+        profile: flags.profile,
+        entryFile: path.basename(file),
+        files: loadWorkspaceFiles(file),
+      });
+      if (!build.success) {
         for (const d of build.diagnostics) console.error(`[${d.code}] ${d.message}`);
         process.exit(1);
       }
-      const tmpDir = fs.mkdtempSync('/tmp/manifest-native-');
-      const rsFile = path.join(tmpDir, 'main.rs');
-      const binFile = path.join(tmpDir, 'main_bin');
-      fs.writeFileSync(rsFile, build.rustCode, 'utf-8');
-      execFileSync(rustcBin, ['-O', rsFile, '-o', binFile], { stdio: 'inherit' });
-      const stdout = execFileSync(binFile, [], { encoding: 'utf-8' });
-      if (stdout) process.stdout.write(stdout);
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      const parsed = parseSolanaProgramSource(source);
+      if (!parsed.program) {
+        console.error('Failed to parse Solana PROGRAM declaration.');
+        process.exit(1);
+      }
+      const sim = new SolanaSimulator(parsed.program);
+      sim.initializeDefaultAccounts();
+      const firstIx = parsed.program.instructions[0];
+      if (firstIx) {
+        const tx = sim.executeInstruction(firstIx.name, 'Authority1111111111111111111111111111111111');
+        console.log(`[Solana Simulator] ${firstIx.name}: ${tx.success ? 'OK' : `REJECTED (${tx.error})`}`);
+      }
+      const probe = detectSolanaSbfToolchain();
+      console.log(`[Solana SBF Runtime] ${probe.details}`);
       return;
     }
 

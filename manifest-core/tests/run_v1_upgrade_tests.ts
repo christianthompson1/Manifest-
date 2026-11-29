@@ -798,12 +798,12 @@ export fn main() -> i64 effects(console) {
   void tsMirEntry;
   void wasmMvmEntry;
 
-  // Planned targets fail honestly
-  for (const plannedId of ['evm-solidity', 'move', 'ton-tact']) {
-    const pRes = await compileManifestV1(conformanceProg, { target: plannedId });
+  // Stage 8 blockchain targets (evm-solidity, move, ton-tact) compile supported MIR constructs and reject unsupported ones cleanly
+  for (const chainId of ['evm-solidity', 'move', 'ton-tact']) {
+    const pRes = await compileManifestV1(conformanceProg, { target: chainId });
     assert(
-      !pRes.success && pRes.diagnostics.some((d) => d.code === 'E_TARGET_PLANNED'),
-      `7.6 Planned target "${plannedId}" fails honestly with E_TARGET_PLANNED`
+      pRes.success && pRes.artifacts.length >= 1,
+      `7.6 Blockchain target "${chainId}" lowers Collatz(27) MIR into ${pRes.artifacts.map((a) => a.filename).join(', ')}`
     );
   }
   assert(COMPILER_TARGETS.length === 8, '7.7 Target registry exposes all 8 documented compiler targets');
@@ -814,7 +814,7 @@ export fn main() -> i64 effects(console) {
   console.log('\n--- 8. CLI Commands, /examples/** Suite, Studio Orchestrator & Editor Linter ---');
 
   const cliTargetsOut = execFileSync('npx', ['tsx', 'manifest-core/src/cli.ts', 'targets'], { encoding: 'utf-8' });
-  assert(cliTargetsOut.includes('mvm') && cliTargetsOut.includes('evm-solidity'), '8.1 CLI `manifest targets` lists implemented and planned targets');
+  assert(cliTargetsOut.includes('mvm') && cliTargetsOut.includes('evm-solidity') && cliTargetsOut.includes('ton-tact') && cliTargetsOut.includes('move'), '8.1 CLI `manifest targets` lists all 8 compiler targets');
 
   const cliDisasmOut = execFileSync(
     'npx',

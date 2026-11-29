@@ -7,18 +7,30 @@ import {
 } from './engine/rust-engine.ts';
 import type { OptimizationPassStats } from './ir/ir-optimizer.ts';
 import type { MIRModule } from './ir/typed-ir.ts';
+import { auditWorkspaceCapabilityPolicy } from './runtime/host-providers.ts';
 import { evaluateMIRModule } from './runtime/semantic-evaluator.ts';
 import type { SemanticEvalResult } from './runtime/semantic-evaluator.ts';
 import type { CapabilityAuditReport } from './semantics/capability-analyzer.ts';
 import type { WorkspaceFiles } from './semantics/module-resolver.ts';
 import type { SemanticDiagnostic } from './semantics/types.ts';
 import { compileSolanaProgramSource } from './solana/solana-compiler.ts';
+import { buildEvmSolidityTarget } from './targets/evm-solidity-target.ts';
+import { buildMoveTarget } from './targets/move-target.ts';
 import { buildNativeTargetSourceOnly } from './targets/native-target.ts';
+import {
+  CompileStatus,
+  ExecutionStatus,
+  getTargetCapabilityEntry,
+  TargetCapabilityEntry,
+  TargetSupportLevel,
+  ValidationStatus,
+} from './targets/target-contract.ts';
 import {
   CompilerTargetArtifact,
   CompilerTargetSpec,
   resolveCompilerTarget,
 } from './targets/target-registry.ts';
+import { buildTonTactTarget } from './targets/ton-tact-target.ts';
 import { compileMIRToWasm } from './targets/wasm-target.ts';
 import { compileMIRToWebJS } from './targets/web-js-target.ts';
 import {
@@ -54,6 +66,11 @@ export interface ManifestV1BuildResult {
   success: boolean;
   compilerEngine?: string;
   target: CompilerTargetSpec;
+  supportLevel?: TargetSupportLevel;
+  compileStatus?: CompileStatus;
+  validationStatus?: ValidationStatus;
+  executionStatus?: ExecutionStatus;
+  capabilityEntry?: TargetCapabilityEntry;
   resolvedProfile: SyntaxProfile;
   diagnostics: SemanticDiagnostic[];
   capabilityAudit?: CapabilityAuditReport;
@@ -64,11 +81,54 @@ export interface ManifestV1BuildResult {
   wasmBytes?: Uint8Array;
   watText?: string;
   jsCode?: string;
+  sourceMapJson?: string;
   htmlPreview?: string;
   rustCode?: string;
+  solidityCode?: string;
+  moveCode?: string;
+  moveToml?: string;
+  tactCode?: string;
+  tactConfigJson?: string;
   idlJson?: string;
   artifacts: CompilerTargetArtifact[];
   limitations: string[];
+}
+
+function mergeWorkspaceCapabilityAudit(
+  source: string,
+  options: ManifestPipelineOptions,
+  diagnostics: SemanticDiagnostic[],
+  capabilityAudit?: CapabilityAuditReport
+): { diagnostics: SemanticDiagnostic[]; capabilityAudit?: CapabilityAuditReport } {
+  const audit = auditWorkspaceCapabilityPolicy(source, options.entryFile, options.files);
+  const existingKeys = new Set(
+    diagnostics.map((d) => `${d.code}:${d.line}:${d.message}`)
+  );
+  const mergedDiags = [...diagnostics];
+  for (const d of audit.diagnostics) {
+    const key = `${d.code}:${d.line}:${d.message}`;
+    if (!existingKeys.has(key)) {
+      mergedDiags.push(d);
+    }
+  }
+  const nextAudit = capabilityAudit
+    ? {
+        ...capabilityAudit,
+        declaredProvides:
+          capabilityAudit.declaredProvides && capabilityAudit.declaredProvides.length > 0
+            ? capabilityAudit.declaredProvides
+            : audit.aggregatedProvides,
+        declaredDenies: Array.from(
+          new Set([...(capabilityAudit.declaredDenies || []), ...audit.aggregatedDenies])
+        ),
+        valid:
+          capabilityAudit.valid &&
+          !mergedDiags.some((d) => d.severity === 'error'),
+        diagnostics: mergedDiags,
+      }
+    : undefined;
+
+  return { diagnostics: mergedDiags, capabilityAudit: nextAudit };
 }
 
 /**
@@ -86,19 +146,23 @@ export async function checkManifestSource(
     files: options.files,
     optimize: options.optimize,
   });
+  const merged = res.isDomainExtension
+    ? { diagnostics: res.diagnostics, capabilityAudit: res.capabilityAudit }
+    : mergeWorkspaceCapabilityAudit(source, options, res.diagnostics, res.capabilityAudit);
+  const ok = res.ok && !merged.diagnostics.some((d) => d.severity === 'error');
   return {
-    ok: res.ok,
+    ok,
     compilerEngine: res.engine,
     compilerVersion: res.engineVersion,
     resolvedProfile: res.resolvedProfile,
     isDomainExtension: res.isDomainExtension,
     domainKind: res.domainKind,
     astSummary: res.astSummary,
-    capabilityAudit: res.capabilityAudit,
+    capabilityAudit: merged.capabilityAudit,
     mir: res.mir,
     irText: res.irText,
     optimizationStats: res.optimizationStats,
-    diagnostics: res.diagnostics,
+    diagnostics: merged.diagnostics,
   };
 }
 
@@ -133,14 +197,22 @@ export async function compileManifestV1(
       };
     }
 
-    if (!rustBuild.ok || !rustBuild.mbcBytes) {
+    const merged = mergeWorkspaceCapabilityAudit(
+      source,
+      options,
+      rustBuild.diagnostics,
+      rustBuild.capabilityAudit
+    );
+    const hasErr = merged.diagnostics.some((d) => d.severity === 'error');
+
+    if (!rustBuild.ok || !rustBuild.mbcBytes || hasErr) {
       return {
         success: false,
         compilerEngine: rustBuild.engine,
         target,
         resolvedProfile: rustBuild.resolvedProfile,
-        diagnostics: rustBuild.diagnostics,
-        capabilityAudit: rustBuild.capabilityAudit,
+        diagnostics: merged.diagnostics,
+        capabilityAudit: merged.capabilityAudit,
         mir: rustBuild.mir,
         irText: rustBuild.irText,
         artifacts: [],
@@ -175,9 +247,14 @@ export async function compileManifestV1(
       success: true,
       compilerEngine: rustBuild.engine,
       target,
+      supportLevel: target.supportLevel,
+      compileStatus: 'COMPILE_SUCCEEDED',
+      validationStatus: 'VALIDATION_SUCCEEDED',
+      executionStatus: 'EXECUTION_SUCCEEDED',
+      capabilityEntry: getTargetCapabilityEntry('mvm'),
       resolvedProfile: rustBuild.resolvedProfile,
-      diagnostics: rustBuild.diagnostics,
-      capabilityAudit: rustBuild.capabilityAudit,
+      diagnostics: merged.diagnostics,
+      capabilityAudit: merged.capabilityAudit,
       mir: rustBuild.mir,
       irText: rustBuild.irText,
       mbcBytes: rustBuild.mbcBytes,
@@ -253,34 +330,72 @@ export async function compileManifestV1(
   const mir = check.mir;
   const modBase = (mir.moduleName || 'main').replace(/[^a-zA-Z0-9_-]/g, '_');
 
+  const capEntry = getTargetCapabilityEntry(target.id);
+
   switch (target.id) {
     case 'web-js': {
       const web = compileMIRToWebJS(mir);
+      const allDiags = [...check.diagnostics, ...web.diagnostics];
+      const hasErr = !web.success || web.diagnostics.some((d) => d.severity === 'error');
+      if (hasErr) {
+        return {
+          success: false,
+          compilerEngine: check.compilerEngine,
+          target,
+          supportLevel: target.supportLevel,
+          compileStatus: 'COMPILE_FAILED',
+          validationStatus: 'VALIDATION_FAILED',
+          executionStatus: 'EXECUTION_FAILED',
+          capabilityEntry: capEntry,
+          resolvedProfile: check.resolvedProfile,
+          diagnostics: allDiags,
+          capabilityAudit: check.capabilityAudit,
+          mir,
+          irText: check.irText,
+          artifacts: [],
+          limitations: target.limitations,
+        };
+      }
+      const artifacts: CompilerTargetArtifact[] = [
+        {
+          filename: 'dist/app.js',
+          mimeType: 'text/javascript',
+          isBinary: false,
+          text: web.jsCode,
+        },
+        {
+          filename: 'dist/index.html',
+          mimeType: 'text/html',
+          isBinary: false,
+          text: web.htmlPreview,
+        },
+      ];
+      if (web.sourceMapJson) {
+        artifacts.push({
+          filename: 'dist/app.js.map',
+          mimeType: 'application/json',
+          isBinary: false,
+          text: web.sourceMapJson,
+        });
+      }
       return {
         success: true,
         compilerEngine: check.compilerEngine,
         target,
+        supportLevel: target.supportLevel,
+        compileStatus: 'COMPILE_SUCCEEDED',
+        validationStatus: 'VALIDATION_SUCCEEDED',
+        executionStatus: 'EXECUTION_SUCCEEDED',
+        capabilityEntry: capEntry,
         resolvedProfile: check.resolvedProfile,
-        diagnostics: check.diagnostics,
+        diagnostics: allDiags,
         capabilityAudit: check.capabilityAudit,
         mir,
         irText: check.irText,
         jsCode: web.jsCode,
+        sourceMapJson: web.sourceMapJson,
         htmlPreview: web.htmlPreview,
-        artifacts: [
-          {
-            filename: 'dist/app.js',
-            mimeType: 'text/javascript',
-            isBinary: false,
-            text: web.jsCode,
-          },
-          {
-            filename: 'dist/index.html',
-            mimeType: 'text/html',
-            isBinary: false,
-            text: web.htmlPreview,
-          },
-        ],
+        artifacts,
         limitations: target.limitations,
       };
     }
@@ -293,6 +408,11 @@ export async function compileManifestV1(
           success: false,
           compilerEngine: check.compilerEngine,
           target,
+          supportLevel: target.supportLevel,
+          compileStatus: 'COMPILE_FAILED',
+          validationStatus: 'VALIDATION_FAILED',
+          executionStatus: 'EXECUTION_FAILED',
+          capabilityEntry: capEntry,
           resolvedProfile: check.resolvedProfile,
           diagnostics: allDiags,
           capabilityAudit: check.capabilityAudit,
@@ -306,6 +426,11 @@ export async function compileManifestV1(
         success: true,
         compilerEngine: check.compilerEngine,
         target,
+        supportLevel: target.supportLevel,
+        compileStatus: 'COMPILE_SUCCEEDED',
+        validationStatus: 'VALIDATION_SUCCEEDED',
+        executionStatus: 'EXECUTION_SUCCEEDED',
+        capabilityEntry: capEntry,
         resolvedProfile: check.resolvedProfile,
         diagnostics: allDiags,
         capabilityAudit: check.capabilityAudit,
@@ -337,20 +462,95 @@ export async function compileManifestV1(
         success: nat.success,
         compilerEngine: check.compilerEngine,
         target,
+        supportLevel: target.supportLevel,
+        compileStatus: nat.compileStatus,
+        validationStatus: nat.validationStatus,
+        executionStatus: nat.executionStatus,
+        capabilityEntry: capEntry,
         resolvedProfile: check.resolvedProfile,
         diagnostics: [...check.diagnostics, ...nat.diagnostics],
         capabilityAudit: check.capabilityAudit,
         mir,
         irText: check.irText,
         rustCode: nat.rustSource,
-        artifacts: [
-          {
-            filename: `build/${modBase}.rs`,
-            mimeType: 'text/x-rust',
-            isBinary: false,
-            text: nat.rustSource,
-          },
-        ],
+        artifacts: nat.success
+          ? [
+              {
+                filename: `build/${modBase}.rs`,
+                mimeType: 'text/x-rust',
+                isBinary: false,
+                text: nat.rustSource,
+              },
+            ]
+          : [],
+        limitations: target.limitations,
+      };
+    }
+
+    case 'evm-solidity': {
+      const evm = buildEvmSolidityTarget(mir);
+      return {
+        success: evm.success,
+        compilerEngine: check.compilerEngine,
+        target,
+        supportLevel: target.supportLevel,
+        compileStatus: evm.compileStatus,
+        validationStatus: evm.validationStatus,
+        executionStatus: evm.executionStatus,
+        capabilityEntry: capEntry,
+        resolvedProfile: check.resolvedProfile,
+        diagnostics: [...check.diagnostics, ...evm.diagnostics],
+        capabilityAudit: check.capabilityAudit,
+        mir,
+        irText: check.irText,
+        solidityCode: evm.solidityCode,
+        artifacts: evm.artifacts,
+        limitations: target.limitations,
+      };
+    }
+
+    case 'move': {
+      const mv = buildMoveTarget(mir);
+      return {
+        success: mv.success,
+        compilerEngine: check.compilerEngine,
+        target,
+        supportLevel: target.supportLevel,
+        compileStatus: mv.compileStatus,
+        validationStatus: mv.validationStatus,
+        executionStatus: mv.executionStatus,
+        capabilityEntry: capEntry,
+        resolvedProfile: check.resolvedProfile,
+        diagnostics: [...check.diagnostics, ...mv.diagnostics],
+        capabilityAudit: check.capabilityAudit,
+        mir,
+        irText: check.irText,
+        moveCode: mv.moveCode,
+        moveToml: mv.moveToml,
+        artifacts: mv.artifacts,
+        limitations: target.limitations,
+      };
+    }
+
+    case 'ton-tact': {
+      const ton = buildTonTactTarget(mir);
+      return {
+        success: ton.success,
+        compilerEngine: check.compilerEngine,
+        target,
+        supportLevel: target.supportLevel,
+        compileStatus: ton.compileStatus,
+        validationStatus: ton.validationStatus,
+        executionStatus: ton.executionStatus,
+        capabilityEntry: capEntry,
+        resolvedProfile: check.resolvedProfile,
+        diagnostics: [...check.diagnostics, ...ton.diagnostics],
+        capabilityAudit: check.capabilityAudit,
+        mir,
+        irText: check.irText,
+        tactCode: ton.tactCode,
+        tactConfigJson: ton.tactConfigJson,
+        artifacts: ton.artifacts,
         limitations: target.limitations,
       };
     }
@@ -360,6 +560,11 @@ export async function compileManifestV1(
         success: false,
         compilerEngine: check.compilerEngine,
         target,
+        supportLevel: target.supportLevel,
+        compileStatus: 'COMPILE_FAILED',
+        validationStatus: 'VALIDATION_FAILED',
+        executionStatus: 'EXECUTION_NOT_AVAILABLE',
+        capabilityEntry: capEntry,
         resolvedProfile: check.resolvedProfile,
         diagnostics: [
           ...check.diagnostics,
@@ -367,7 +572,7 @@ export async function compileManifestV1(
             code: 'E_SOLANA_CONTRACT_REQUIRED',
             severity: 'error',
             message:
-              'Solana (SBF) target requires a smart-contract PROGRAM declaration (e.g. PROGRAM Counter ... END). For general-purpose Manifest programs, select Manifest VM (.mbc), JavaScript / Web, WebAssembly (.wasm), or Native.',
+              'Solana (SBF) target requires a smart-contract PROGRAM declaration (e.g. PROGRAM Counter ... END). For general-purpose Manifest programs, select another target.',
             line: 1,
             column: 1,
           },
@@ -403,6 +608,11 @@ function compileSolanaExtension(
     success: solRes.success,
     compilerEngine: check.compilerEngine,
     target,
+    supportLevel: target.supportLevel,
+    compileStatus: solRes.success ? 'PARTIALLY_SUPPORTED' : 'COMPILE_FAILED',
+    validationStatus: solRes.success ? 'VALIDATION_SUCCEEDED' : 'VALIDATION_FAILED',
+    executionStatus: 'EXECUTION_NOT_AVAILABLE',
+    capabilityEntry: getTargetCapabilityEntry('solana-sbf'),
     resolvedProfile: check.resolvedProfile,
     diagnostics: [
       ...check.diagnostics.filter((d) => d.code !== 'E_SOLANA_TARGET_ONLY'),

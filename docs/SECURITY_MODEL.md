@@ -1,9 +1,10 @@
 # Manifest Security, Capability & Sandboxing Model — Version 1.0
 
 **Implementation Reference:**
-- Compile-time verifier: `manifest-core/src/semantics/capability-analyzer.ts`
-- Bytecode verifier & runtime gate: `mvm/crates/mvm-core/src/verifier.rs`, `capability.rs`
-- Web JS capability sandbox: `manifest-core/src/targets/web-js-target.ts`
+- Compile-time & cross-module verifier: `manifest-core/src/semantics/capability-analyzer.ts`, `manifest-core/src/semantics/module-resolver.ts`, `mvm/crates/manifest-compiler/src/{capabilities.rs,resolver.rs}`
+- Authoritative host provider registry & path sandbox: `manifest-core/src/runtime/host-providers.ts` (`HostProviderRegistry`, `auditWorkspaceCapabilityPolicy`)
+- Bytecode verifier & runtime gate: `manifest-core/src/bytecode/mbc-reader.ts`, `mvm/crates/mvm-core/src/{verifier.rs,capabilities.rs,host.rs}`
+- Target backend capability guards: `manifest-core/src/targets/` (all 8 target backends)
 - Studio iframe isolation: `src/studio/preview/PreviewPanel.tsx`
 
 ---
@@ -12,16 +13,16 @@
 
 Manifest is designed on the **Principle of Least Authority (PoLA)** across four defense-in-depth layers:
 
-1. **Layer 1 — Static Transitive Capability & Effect Verification (`manifest-core`)**: Source modules cannot compile if they invoke—directly or transitively across any call chain—an undeclared or explicitly denied host capability.
-2. **Layer 2 — Binary `.mbc` Static Verification (`mvm-core/src/verifier.rs`)**: Hand-crafted or untrusted `.mbc` bytecode is statically verified for stack-height consistency, jump instruction boundaries, operand table bounds, and `requires`/`denies` non-contradiction before execution begins.
-3. **Layer 3 — Rust MVM Runtime Capability Policy (`mvm-core/src/capability.rs`)**: Every `HOST_CALL` instruction checks the intersection of module-declared `requires` (minus `denies`) and **host-granted capabilities** (`--cap` in CLI or Studio runtime configuration). Memory safety is guaranteed by `#![forbid(unsafe_code)]` in `mvm-core` plus deterministic step, call-depth, and heap-object limits.
+1. **Layer 1 — Static Transitive Capability, `provides` Non-Escalation & Cross-Module Verification (`manifest-core` & `manifest-compiler`)**: Source modules cannot compile if they invoke—directly or transitively across any call chain—an undeclared or explicitly denied host capability, or if `requires` / `provides` conflicts hierarchically with `denies` within a module or across imported modules.
+2. **Layer 2 — Binary `.mbc` Static Verification (`mvm-core/src/verifier.rs` & `mbc-reader.ts`)**: Hand-crafted or untrusted `.mbc` bytecode is statically verified for stack-height consistency, jump instruction boundaries, operand table bounds, `requires`/`provides` vs `denies` non-contradiction, and exact `IMPORT_TABLE` symbol/capability/arity/`hasReturn` agreement against `HostProviderRegistry`.
+3. **Layer 3 — Runtime `HostProviderRegistry` & `CapabilityPolicy` (`mvm-core` & `mvm-runner.ts`)**: Every `HOST_CALL` checks the intersection of module `requires` (excluding `denies`—`provides` is ignored for authorization) and explicit **host-granted capabilities** (`--cap` in CLI or Studio runtime configuration), enforces strict argument/return contracts, validates VFS paths against traversal (`..`, NUL, absolute/drive paths), and enforces per-run call and payload byte quotas (`E_MVM_HOST_QUOTA`). Memory safety is guaranteed by `#![forbid(unsafe_code)]` in `mvm-core` plus step, call-depth, and heap limits.
 4. **Layer 4 — Browser Preview & Web JS Sandboxing (`PreviewPanel.tsx` & `web-js-target.ts`)**: All web previews execute inside `<iframe sandbox="allow-scripts">` **without** `allow-same-origin`, preventing access to parent DOM, IndexedDB, `localStorage`, cookies, or parent navigation.
 
 ---
 
 ## 2. Static Capability & Effect Rules
 
-### 2.1 Module-Level Declarations
+### 2.1 Module-Level Declarations (`requires`, `provides`, `denies`)
 ```manifest
 module payment_auditor;
 
@@ -29,9 +30,9 @@ requires [console, crypto];
 provides [audit_service];
 denies [net, fs.write];
 ```
-- **`requires`**: Capabilities the module requests from its host runtime. Prefix matching applies (`requires [fs]` authorizes `fs.read` and `fs.write`; `requires [fs.read]` does **not** authorize `fs.write`).
-- **`provides`**: Logical capability tags exported by this module for architectural auditing.
-- **`denies`**: Hard negative guarantee. If `denies [net]` is present, neither this module nor any function imported into it may perform `net` operations (`E_CAP_DENIED`). Overlapping `requires` and `denies` fails immediately (`E_CAP_CONFLICT`).
+- **`requires`** / **`REQUIRES`**: Host capabilities the module requests from its runtime. Hierarchical dot-segment matching applies (`capabilityCovers`): `fs` authorizes `fs.read` and `fs.write`; `fs.read` does **not** authorize `fs` or `fs.write`, and partial prefixes like `fs_extra` never match `fs`.
+- **`provides`** / **`PROVIDES`**: Declarative module-provided adapter/capability metadata preserved in AST, formatter round-trips, and `.mbc` headers. **`provides` NEVER grants or self-escalates host permissions and NEVER substitutes for `requires`.**
+- **`denies`** / **`DENIES`**: Hard negative guarantee that **always overrides** `requires`, `provides`, and transitive calls both within a single module and across imported modules (`E_CAP_DENIED` / `E_CAPABILITY_CONTRADICTION`). Even `denies [console]` disables implicit default console access.
 
 ### 2.2 Transitive Function Effect Propagation
 `analyzeCapabilitiesAndEffects()` builds the module call graph `G = (V, E)` and computes the least fixed point:
@@ -40,20 +41,24 @@ effects(f) = direct_effects(f) ∪ ⋃_{g ∈ callees(f)} effects(g)
 ```
 - If `fn helper()` calls `fs.write_text(...)`, `effects(helper)` contains `fs.write`.
 - If `fn process()` calls `helper()`, `effects(process)` automatically acquires `fs.write`.
-- If `process` is annotated `fn process() effects(console)` (or `effects(pure)`), compilation fails with `E_EFFECT_VIOLATION` naming the transitive `fs.write` effect!
+- If `process` is annotated `fn process() effects(console)` (or `effects(pure)`), compilation fails with `E_EFFECT_VIOLATION` naming the transitive `fs.write` effect.
 
 ---
 
-## 3. Runtime Capability Enforcement
+## 3. Runtime & Target Enforcement
 
-Compile-time checks alone are insufficient when executing precompiled `.mbc` binaries or running untrusted code in restricted environments:
+Compile-time checks alone are insufficient when executing precompiled `.mbc` binaries or lowering IR to external targets:
 
-| Scenario | Compile-Time Result | Rust MVM Runtime Result |
+| Scenario | Compile-Time Result | Runtime / Target Result |
 |---|---|---|
-| Source calls `net.get` without `requires [net]` | **Rejected** (`E_CAP_UNDECLARED`) | N/A |
-| Source declares `requires [net]` & `denies [net]` | **Rejected** (`E_CAP_CONFLICT`) | **Rejected** (`VerifyError`) |
-| Valid `.mbc` has `requires [fs.write]`, run with `mvm run prog.mbc` (host only grants `console`) | Compiled OK | **Traps at `HOST_CALL`** (`VmTrapKind::CapabilityDenied`) |
-| Valid `.mbc` has `requires [fs.write]`, run with `mvm run prog.mbc --cap console --cap fs.write` | Compiled OK | **Allowed** |
+| Source calls `net.get` without `requires [net]` | **Rejected** (`E_CAP_UNDECLARED`) | Every backend rejects missing `requires` (`E_*_CAPABILITY_REQUIRED`) |
+| Source declares `provides [crypto]` without `requires [crypto]` | **Rejected** (`E_CAP_UNDECLARED`) | `provides` never authorizes; MVM & targets reject |
+| Source or imported module declares `provides`/`requires` overlapping `denies` | **Rejected** (`E_CAPABILITY_CONTRADICTION`) | `.mbc` verifier & all 8 targets reject before codegen/run |
+| Forged `.mbc` alters `IMPORT_TABLE` symbol, capability, arity, or `hasReturn` | N/A | **Rejected** by `verifyMbcBytes` (`E_MVM_VERIFY_FAILED`) |
+| Valid `.mbc` calls `fs.read_text("../secret")` or `"/etc/passwd"` | Compiled OK | **Traps** (`E_MVM_HOST_UNSAFE_PATH`) |
+| Valid `.mbc` calls `db.query` / `net.get` without host adapter | Compiled OK | **Fails explicitly** (`E_MVM_PROVIDER_UNAVAILABLE`, no mock data) |
+| Host call exceeds per-run call count or byte quota | Compiled OK | **Traps** (`E_MVM_HOST_QUOTA`) |
+| Valid `.mbc` has `requires [fs.write]`, run with `fs.read` grant only | Compiled OK | **Traps at `HOST_CALL`** (`E_MVM_CAPABILITY_DENIED`) |
 | Infinite loop `while true {}` in `.mbc` | Compiled OK | **Traps deterministically** at `max_steps` (`StepLimitExceeded`) |
 
 ---

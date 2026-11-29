@@ -29,6 +29,7 @@ import {
   verifyMbcBytes,
   decodeMbcContainer,
   resolveCompilerTarget,
+  capabilityCovers,
 } from '../../../manifest-core/src/index.ts';
 import { SolanaSimulator } from '../../../manifest-core/src/solana/solana-simulator.ts';
 
@@ -290,11 +291,9 @@ export class ManifestExecutionProvider implements ExecutionProvider {
           brandPathsToFetch.add(chk.normalized);
         }
       }
-      // Also always warm up logo-dark and wordmark if any brand asset is used or landing app runs
-      for (const bp of KNOWN_BRAND_ASSETS) {
-        if (!assetMap[bp] && bp.endsWith('.svg')) {
-          brandPathsToFetch.add(bp);
-        }
+
+      if (brandPathsToFetch.size === 0) {
+        return assetMap;
       }
 
       await Promise.all(
@@ -506,6 +505,49 @@ export class ManifestExecutionProvider implements ExecutionProvider {
       };
     }
 
+    // Move target requires external Aptos/Move CLI — never fabricate Move VM execution in browser!
+    if (effectiveTarget === 'move') {
+      const pipelineRes = await runManifestPipeline(entryFile.content, 'move', {
+        profile: options.syntaxProfile || project.syntaxProfile,
+        modulePath: entryFile.path,
+        files: workspaceFiles,
+      });
+      const msg =
+        'Aptos Move bytecode compilation and Move VM execution require an external host CLI (`aptos`, `move`, or `sui`). Use "Build" to emit Move.toml and sources/*.move.';
+      return {
+        runId,
+        timestamp: Date.now(),
+        success: false,
+        providerId: this.id,
+        projectKind: 'manifest',
+        previewKind: 'diagnostic-error',
+        resolvedEntryPath: entryFile.path,
+        targetId: 'move',
+        targetStatus: 'requires-toolchain',
+        syntaxProfile: pipelineRes.syntaxProfile,
+        outputCode: pipelineRes.outputCode,
+        ir: pipelineRes.ir,
+        irText: pipelineRes.irText,
+        capabilityAudit: pipelineRes.capabilityAudit,
+        artifacts: pipelineRes.artifacts,
+        diagnostics: [
+          ...pipelineRes.diagnostics,
+          {
+            line: 1,
+            column: 1,
+            severity: 'error',
+            source: 'compiler',
+            code: 'E_MOVE_TOOLCHAIN_REQUIRED',
+            message: msg,
+            hint: 'Click "Build" to emit Move source files, or switch target to MVM / EVM / TON.',
+          },
+        ],
+        logs: [`[Move Backend] ${msg}`],
+        durationMs: Math.round(performance.now() - startTime),
+        error: msg,
+      };
+    }
+
     const pipelineRes = await runManifestPipeline(entryFile.content, effectiveTarget, {
       profile: options.syntaxProfile || project.syntaxProfile,
       modulePath: entryFile.path,
@@ -645,6 +687,20 @@ export class ManifestExecutionProvider implements ExecutionProvider {
         ],
         durationMs,
       };
+    }
+
+    // ------------------------------------------------------------------------
+    // Target 3b: Solidity / EVM (`solc` + `@ethereumjs/evm` via /api/compile)
+    // ------------------------------------------------------------------------
+    if (effectiveTarget === 'evm-solidity') {
+      return this.executeChainTargetViaServer('evm-solidity', entryFile.path, entryFile.content, project, options, pipelineRes, startTime);
+    }
+
+    // ------------------------------------------------------------------------
+    // Target 3c: Tact / TON (`@tact-lang/compiler` + `@ton/sandbox` via /api/compile)
+    // ------------------------------------------------------------------------
+    if (effectiveTarget === 'ton-tact') {
+      return this.executeChainTargetViaServer('ton-tact', entryFile.path, entryFile.content, project, options, pipelineRes, startTime);
     }
 
     // ------------------------------------------------------------------------
@@ -852,11 +908,21 @@ export class ManifestExecutionProvider implements ExecutionProvider {
       // ('fs.read', 'fs.write', 'net.http', 'crypto', 'env', 'process', 'solana')
       const hostPermittedCaps = new Set<string>(SAFE_DEFAULT_CAPS);
 
-      // Granted capabilities are the intersection of declared requirements and host-authorized permissions,
-      // strictly respecting any explicit denials.
-      grantedCaps = Array.from(
-        new Set([...decoded.requires, ...decoded.imports.map((imp) => imp.capability)])
-      ).filter((c) => hostPermittedCaps.has(c) && !decoded.denies.includes(c));
+      // Granted capabilities are the intersection of module-declared requirements (or implicit safe console
+      // when requires is empty and console is not denied) and host-authorized permissions,
+      // strictly respecting hierarchical denials.
+      const consoleDenied = decoded.denies.some((d) => capabilityCovers(d, 'console'));
+      const effectiveDeclared =
+        decoded.requires.length > 0
+          ? decoded.requires
+          : consoleDenied
+            ? []
+            : ['console'];
+      grantedCaps = Array.from(new Set(effectiveDeclared)).filter(
+        (c) =>
+          Array.from(hostPermittedCaps).some((hp) => capabilityCovers(hp, c)) &&
+          !decoded.denies.some((d) => capabilityCovers(d, c))
+      );
     } catch (err: any) {
       const msg = `Bytecode container decode error: ${err.message || String(err)}`;
       return {
@@ -877,7 +943,7 @@ export class ManifestExecutionProvider implements ExecutionProvider {
 
     const vmRes = await executeMbcInRustVm(mbcBytes, {
       entryFunction: 'main',
-      grantedCapabilities: grantedCaps.length > 0 ? grantedCaps : ['console'],
+      grantedCapabilities: grantedCaps,
       virtualFiles: workspaceFiles,
       maxSteps: 1_000_000,
     });
@@ -963,6 +1029,182 @@ export class ManifestExecutionProvider implements ExecutionProvider {
       logs,
       durationMs,
     };
+  }
+
+  private async executeChainTargetViaServer(
+    targetId: 'evm-solidity' | 'ton-tact',
+    entryPath: string,
+    source: string,
+    project: ManifestProject,
+    options: ExecutionOptions,
+    pipelineRes: any,
+    startTime: number
+  ): Promise<UnifiedExecutionResult> {
+    const label = targetId === 'evm-solidity' ? 'EVM / Solidity (solc + @ethereumjs/evm)' : 'TON / Tact (@tact-lang/compiler + @ton/sandbox)';
+    if (typeof fetch !== 'function') {
+      const msg = `${label} execution requires Node CLI or Studio server API; Solidity/Tact source generated in build/.`;
+      return {
+        runId: options.runId || `chain-run-${Date.now()}`,
+        timestamp: Date.now(),
+        success: false,
+        providerId: this.id,
+        projectKind: 'manifest',
+        previewKind: 'diagnostic-error',
+        resolvedEntryPath: entryPath,
+        targetId,
+        targetStatus: 'available-with-limitations',
+        syntaxProfile: pipelineRes.syntaxProfile,
+        outputCode: pipelineRes.outputCode,
+        artifacts: pipelineRes.artifacts,
+        diagnostics: [
+          ...pipelineRes.diagnostics,
+          { line: 1, column: 1, severity: 'error', source: 'compiler', code: 'E_SERVER_TOOLCHAIN_UNREACHABLE', message: msg },
+        ],
+        logs: [`[${targetId}] ${msg}`],
+        durationMs: Math.round(performance.now() - startTime),
+        error: msg,
+      };
+    }
+
+    try {
+      const profile = options.syntaxProfile || project.syntaxProfile;
+      const resp = await fetch('/api/compile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source,
+          target: targetId,
+          profile: profile === 'beginner' || profile === 'professional' ? profile : undefined,
+          execute: true,
+        }),
+      });
+      const data = await resp.json();
+      const durationMs = Math.round(performance.now() - startTime);
+
+      const mergedArtifacts = Array.isArray(data.artifacts)
+        ? data.artifacts.map((a: any) => ({
+            fileName: a.filename,
+            fileType: a.filename.split('.').pop() || 'text',
+            content: a.text || (a.isBinary ? `[Binary ${a.byteLength} bytes]` : ''),
+            sizeBytes: a.byteLength || (a.text ? new TextEncoder().encode(a.text).byteLength : 0),
+            isBinary: Boolean(a.isBinary),
+            mimeType: a.mimeType,
+          }))
+        : pipelineRes.artifacts;
+
+      const exec = data.execution || {};
+      const execFailed =
+        !data.success ||
+        Boolean(exec.reverted) ||
+        Boolean(exec.aborted);
+
+      if (execFailed) {
+        const errMsg =
+          exec.revertReason ||
+          exec.abortReason ||
+          data.error ||
+          data.diagnostics?.[0]?.message ||
+          `${label} failed`;
+        return {
+          runId: options.runId || `chain-run-${Date.now()}`,
+          timestamp: Date.now(),
+          success: false,
+          providerId: this.id,
+          projectKind: 'manifest',
+          previewKind: 'diagnostic-error',
+          resolvedEntryPath: entryPath,
+          targetId,
+          targetStatus: 'available-with-limitations',
+          syntaxProfile: pipelineRes.syntaxProfile,
+          outputCode: pipelineRes.outputCode,
+          ir: pipelineRes.ir,
+          irText: pipelineRes.irText,
+          artifacts: mergedArtifacts,
+          diagnostics: [
+            ...(data.diagnostics || pipelineRes.diagnostics || []),
+            ...(exec.revertReason || exec.abortReason
+              ? [{ line: 1, column: 1, severity: 'error', source: 'compiler', code: targetId === 'evm-solidity' ? 'E_EVM_REVERT' : 'E_TVM_ABORT', message: errMsg }]
+              : []),
+          ],
+          logs: [
+            `[${label}] Status: ${data.compileStatus || 'COMPILE_FAILED'} / ${data.validationStatus || 'VALIDATION_FAILED'} / ${data.executionStatus || 'EXECUTION_FAILED'}`,
+            `[Error] ${errMsg}`,
+          ],
+          durationMs,
+          error: errMsg,
+        };
+      }
+
+      const stdoutLogs: string[] = Array.isArray(exec.logs) ? exec.logs : [];
+      const bytecodeMetric =
+        targetId === 'evm-solidity'
+          ? `${Math.floor((data.bytecodeHex?.length || 0) / 2)} bytes`
+          : `${data.codeBocLength || 0} bytes BoC`;
+      const previewHtml = this.generateMvmPreviewHtml({
+        entryPath,
+        profile: `${targetId} (${data.validationStatus || 'VALIDATION_SUCCEEDED'})`,
+        mbcSizeBytes: targetId === 'evm-solidity' ? Math.floor((data.bytecodeHex?.length || 0) / 2) : (data.codeBocLength || 0),
+        returnValue: String(exec.returnValue ?? 'void'),
+        stdout: [
+          `Contract: ${exec.contractAddress || 'deployed'}`,
+          `Gas Used: ${exec.gasUsed || 'n/a'}`,
+          ...stdoutLogs,
+        ],
+        steps: Number(exec.gasUsed || 0),
+        grantedCaps: (pipelineRes.capabilityAudit?.declaredRequires || []) as string[],
+        durationMs,
+      });
+
+      return {
+        runId: options.runId || `chain-run-${Date.now()}`,
+        timestamp: Date.now(),
+        success: true,
+        providerId: this.id,
+        projectKind: 'manifest',
+        previewKind: 'terminal-output',
+        resolvedEntryPath: entryPath,
+        targetId,
+        targetStatus: 'available-with-limitations',
+        syntaxProfile: pipelineRes.syntaxProfile,
+        previewHtml,
+        outputCode: pipelineRes.outputCode,
+        ir: pipelineRes.ir,
+        irText: pipelineRes.irText,
+        returnValue: String(exec.returnValue ?? 'void'),
+        artifacts: mergedArtifacts,
+        diagnostics: data.diagnostics || pipelineRes.diagnostics || [],
+        logs: [
+          `[${label}] Compiled (${bytecodeMetric}) & executed in ${durationMs}ms`,
+          `[Address] ${exec.contractAddress || 'n/a'} | Gas: ${exec.gasUsed || 'n/a'}`,
+          ...stdoutLogs.map((l) => `[Log] ${l}`),
+          `[Return] ${String(exec.returnValue ?? 'void')}`,
+        ],
+        durationMs,
+      };
+    } catch (err: any) {
+      const msg = `${label} server compilation unreachable (${err?.message || String(err)}). Source codegen succeeded locally in build/.`;
+      return {
+        runId: options.runId || `chain-run-${Date.now()}`,
+        timestamp: Date.now(),
+        success: false,
+        providerId: this.id,
+        projectKind: 'manifest',
+        previewKind: 'diagnostic-error',
+        resolvedEntryPath: entryPath,
+        targetId,
+        targetStatus: 'available-with-limitations',
+        syntaxProfile: pipelineRes.syntaxProfile,
+        outputCode: pipelineRes.outputCode,
+        artifacts: pipelineRes.artifacts,
+        diagnostics: [
+          ...pipelineRes.diagnostics,
+          { line: 1, column: 1, severity: 'error', source: 'compiler', code: 'E_SERVER_TOOLCHAIN_UNREACHABLE', message: msg },
+        ],
+        logs: [`[${targetId}] ${msg}`],
+        durationMs: Math.round(performance.now() - startTime),
+        error: msg,
+      };
+    }
   }
 
   public getCapabilities(): ProviderCapability {

@@ -15,6 +15,11 @@ import {
   MbcSectionTag,
   MbcStructDesc,
 } from './mbc-format.ts';
+import {
+  capabilityCovers,
+  capabilityOverlaps,
+  HostProviderRegistry,
+} from '../runtime/host-providers.ts';
 
 class ByteReader {
   private pos = 0;
@@ -438,6 +443,7 @@ export function decodeMbcContainer(bytes: Uint8Array): DecodedMbcModule {
 
 export interface MbcVerificationResult {
   valid: boolean;
+  phase?: 'decode' | 'verify';
   errors: string[];
   module?: DecodedMbcModule;
 }
@@ -450,19 +456,42 @@ export function verifyMbcBytes(bytes: Uint8Array): MbcVerificationResult {
   try {
     mod = decodeMbcContainer(bytes);
   } catch (err: any) {
-    return { valid: false, errors: [err?.message || String(err)] };
+    return { valid: false, phase: 'decode', errors: [err?.message || String(err)] };
   }
 
   const errors: string[] = [];
 
   for (const d of mod.denies) {
-    if (mod.requires.includes(d)) {
-      errors.push(`Capability '${d}' is simultaneously listed in requires and denies`);
+    for (const r of mod.requires) {
+      if (capabilityOverlaps(d, r)) {
+        errors.push(`Capability '${r}' conflicts with denied capability '${d}'`);
+      }
+    }
+    for (const p of mod.provides) {
+      if (capabilityOverlaps(d, p)) {
+        errors.push(`Provided capability '${p}' conflicts with denied capability '${d}'`);
+      }
     }
   }
+  const registry = HostProviderRegistry.getDefault();
   for (const imp of mod.imports) {
-    if (mod.denies.some((d) => imp.capability === d || imp.capability.startsWith(`${d}.`))) {
-      errors.push(`Host import '${imp.symbol}' requires denied capability '${imp.capability}'`);
+    const contractErr = registry.validateMbcImport(imp);
+    if (contractErr) {
+      errors.push(contractErr);
+      continue;
+    }
+    if (imp.capability !== 'pure') {
+      const deniedBy = mod.denies.find((d) => capabilityCovers(d, imp.capability));
+      if (deniedBy) {
+        errors.push(`Host import '${imp.symbol}' requires denied capability '${deniedBy}'`);
+      }
+      const isImplicitConsoleAllowed = imp.capability === 'console' && mod.requires.length === 0;
+      const coveredByRequires = mod.requires.some((r) => capabilityCovers(r, imp.capability));
+      if (!isImplicitConsoleAllowed && !coveredByRequires) {
+        errors.push(
+          `Host import '${imp.symbol}' requires undeclared capability '${imp.capability}'`
+        );
+      }
     }
   }
   if (mod.entryFnIndex !== null && mod.entryFnIndex >= mod.functions.length) {
@@ -719,6 +748,7 @@ export function verifyMbcBytes(bytes: Uint8Array): MbcVerificationResult {
 
   return {
     valid: errors.length === 0,
+    ...(errors.length > 0 ? { phase: 'verify' as const } : {}),
     errors,
     module: mod,
   };

@@ -14,7 +14,7 @@ import {
   DecodedMbcModule,
   MbcOpcode,
 } from '../bytecode/mbc-format.ts';
-import { decodeMbcContainer } from '../bytecode/mbc-reader.ts';
+import { decodeMbcContainer, verifyMbcBytes } from '../bytecode/mbc-reader.ts';
 import {
   DEFAULT_MAX_HEAP_BYTES,
   GcStatistics,
@@ -22,7 +22,13 @@ import {
   MvmValue,
   RootProvider,
 } from './mvm-heap.ts';
-import { sha256Utf8Hex } from '../stdlib/sha256.ts';
+import {
+  capabilityCovers,
+  capabilityOverlaps,
+  HostProviderRegistry,
+  HostProviderUsageStats,
+  HostTypedValue,
+} from '../runtime/host-providers.ts';
 import { checkedF64ToI64 } from '../stdlib/num-conv.ts';
 
 const I64_MIN = -9223372036854775808n;
@@ -40,6 +46,9 @@ export interface MvmInterpreterOptions {
   onConsoleLog?: (line: string) => void;
   networkHandler?: (url: string) => string;
   dbHandler?: (query: string) => string;
+  fixedTimestampMs?: number;
+  maxHostCallsPerRun?: Record<string, number>;
+  maxHostBytesPerRun?: Record<string, number>;
   cancellationToken?: { isCancelled: boolean };
 }
 
@@ -118,13 +127,62 @@ export class MvmInterpreter {
           virtualFiles: vfs,
         };
       }
+      const verif = verifyMbcBytes(moduleOrBytes);
+      if (!verif.valid) {
+        return {
+          ok: false,
+          phase: 'verify',
+          returnType: 'void',
+          returnValue: 'void',
+          stdout,
+          steps: 0,
+          heapObjects: 0,
+          gcStats: emptyGcStats(maxHeapObjects, maxHeapBytes),
+          error: `E_MVM_VERIFY_FAILED: ${verif.errors.join('; ')}`,
+          virtualFiles: vfs,
+        };
+      }
     } else {
       mod = moduleOrBytes;
     }
 
-    // Capability policy verification against module denies
+    const hostRegistry = HostProviderRegistry.getDefault();
+    const hostUsage: HostProviderUsageStats = {
+      callsByProvider: {},
+      bytesByProvider: {},
+    };
+
+    // Capability policy & import table consistency verification
     for (const d of mod.denies) {
-      if (granted.has(d)) {
+      if (mod.requires.some((r) => capabilityOverlaps(d, r))) {
+        return {
+          ok: false,
+          phase: 'verify',
+          returnType: 'void',
+          returnValue: 'void',
+          stdout,
+          steps: 0,
+          heapObjects: 0,
+          gcStats: emptyGcStats(maxHeapObjects, maxHeapBytes),
+          error: `E_MVM_CAPABILITY_DENIED: Capability '${d}' conflicts with module requires`,
+          virtualFiles: vfs,
+        };
+      }
+      if (mod.provides.some((p) => capabilityOverlaps(d, p))) {
+        return {
+          ok: false,
+          phase: 'verify',
+          returnType: 'void',
+          returnValue: 'void',
+          stdout,
+          steps: 0,
+          heapObjects: 0,
+          gcStats: emptyGcStats(maxHeapObjects, maxHeapBytes),
+          error: `E_MVM_CAPABILITY_DENIED: Capability '${d}' conflicts with module provides`,
+          virtualFiles: vfs,
+        };
+      }
+      if (Array.from(granted).some((g) => capabilityCovers(d, g))) {
         return {
           ok: false,
           phase: 'verify',
@@ -135,6 +193,23 @@ export class MvmInterpreter {
           heapObjects: 0,
           gcStats: emptyGcStats(maxHeapObjects, maxHeapBytes),
           error: `E_MVM_CAPABILITY_DENIED: Execution denied by module policy for capability '${d}'`,
+          virtualFiles: vfs,
+        };
+      }
+    }
+    for (const imp of mod.imports) {
+      const impErr = hostRegistry.validateMbcImport(imp);
+      if (impErr) {
+        return {
+          ok: false,
+          phase: 'verify',
+          returnType: 'void',
+          returnValue: 'void',
+          stdout,
+          steps: 0,
+          heapObjects: 0,
+          gcStats: emptyGcStats(maxHeapObjects, maxHeapBytes),
+          error: `E_MVM_VERIFY_FAILED: ${impErr}`,
           virtualFiles: vfs,
         };
       }
@@ -677,104 +752,181 @@ export class MvmInterpreter {
               throw new MvmRuntimeTrap('E_MVM_INVALID_CALL', `Invalid host import #${impIdx}`);
             }
 
-            // Capability enforcement: check if granted (exact or explicit parent dot-boundary; never child-to-parent)
-            const reqCap = imp.capability;
-            const hostAllowed =
-              reqCap === 'pure' ||
-              Array.from(granted).some(
-                (g) => g === reqCap || reqCap.startsWith(`${g}.`)
-              );
-            if (!hostAllowed) {
-              throw new MvmRuntimeTrap(
-                'E_MVM_CAPABILITY_DENIED',
-                `Access to host capability '${reqCap}' required by '${imp.symbol}' was denied by host policy`
-              );
-            }
-
             const hostArgs: MvmValue[] = [];
             for (let i = 0; i < imp.arity; i++) {
               hostArgs.unshift(pop());
             }
 
-            // Host Dispatch
-            switch (imp.symbol) {
-              case 'console.print':
-              case 'print':
-              case 'println':
-              case 'std::io::print':
-              case 'std::io::println': {
-                const line = hostArgs.map((a) => (a.kind === 'str' ? a.value : heap.formatValue(a))).join(' ');
-                stdout.push(line);
-                if (options.onConsoleLog) options.onConsoleLog(line);
+            // Pure stdlib intrinsics lowered as HOST_CALL
+            if (imp.capability === 'pure') {
+              switch (imp.symbol) {
+                case 'std::conv::to_str':
+                case 'to_str': {
+                  const v = hostArgs[0] || { kind: 'void' as const };
+                  push({ kind: 'str', value: v.kind === 'str' ? v.value : heap.formatValue(v) });
+                  break;
+                }
+                case 'std::conv::to_f64':
+                case 'to_f64': {
+                  const v = hostArgs[0];
+                  if (v?.kind === 'i64') push({ kind: 'f64', value: Number(v.value) });
+                  else if (v?.kind === 'f64') push({ kind: 'f64', value: v.value });
+                  else throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects i64 or f64`);
+                  break;
+                }
+                case 'std::conv::to_i64':
+                case 'to_i64': {
+                  const v = hostArgs[0];
+                  if (v?.kind === 'i64') push({ kind: 'i64', value: v.value });
+                  else if (v?.kind === 'f64') push({ kind: 'i64', value: checkedF64ToI64(v.value) });
+                  else throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects f64 or i64`);
+                  break;
+                }
+                case 'std::math::abs':
+                case 'math.abs':
+                case 'abs': {
+                  const v = hostArgs[0];
+                  if (v?.kind === 'i64') {
+                    push({ kind: 'i64', value: checkI64(v.value < 0n ? -v.value : v.value, 'abs') });
+                  } else if (v?.kind === 'f64') {
+                    push({ kind: 'f64', value: Math.abs(v.value) });
+                  } else {
+                    throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects i64 or f64`);
+                  }
+                  break;
+                }
+                case 'std::math::abs_f64':
+                case 'abs_f64': {
+                  const v = hostArgs[0];
+                  if (v?.kind !== 'f64') throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects f64`);
+                  push({ kind: 'f64', value: Math.abs(v.value) });
+                  break;
+                }
+                case 'std::math::min':
+                case 'math.min':
+                case 'min': {
+                  const a = hostArgs[0];
+                  const b = hostArgs[1];
+                  if (a?.kind !== 'i64' || b?.kind !== 'i64') {
+                    throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects (i64, i64)`);
+                  }
+                  push({ kind: 'i64', value: a.value < b.value ? a.value : b.value });
+                  break;
+                }
+                case 'std::math::max':
+                case 'math.max':
+                case 'max': {
+                  const a = hostArgs[0];
+                  const b = hostArgs[1];
+                  if (a?.kind !== 'i64' || b?.kind !== 'i64') {
+                    throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects (i64, i64)`);
+                  }
+                  push({ kind: 'i64', value: a.value > b.value ? a.value : b.value });
+                  break;
+                }
+                case 'std::math::sqrt':
+                case 'math.sqrt':
+                case 'sqrt': {
+                  const v = hostArgs[0];
+                  if (v?.kind !== 'f64') throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects f64`);
+                  push({ kind: 'f64', value: Math.sqrt(v.value) });
+                  break;
+                }
+                case 'std::str::len':
+                case 'str.len':
+                case 'len': {
+                  const v = hostArgs[0];
+                  if (v?.kind === 'str') push({ kind: 'i64', value: BigInt(Array.from(v.value).length) });
+                  else if (v?.kind === 'array_ref') push({ kind: 'i64', value: BigInt(heap.getArray(v.id).items.length) });
+                  else throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects str or array`);
+                  break;
+                }
+                case 'std::str::upper':
+                case 'str.upper': {
+                  const v = hostArgs[0];
+                  if (v?.kind !== 'str') throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects str`);
+                  push({ kind: 'str', value: v.value.toUpperCase() });
+                  break;
+                }
+                case 'std::str::lower':
+                case 'str.lower': {
+                  const v = hostArgs[0];
+                  if (v?.kind !== 'str') throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects str`);
+                  push({ kind: 'str', value: v.value.toLowerCase() });
+                  break;
+                }
+                case 'std::str::trim':
+                case 'str.trim': {
+                  const v = hostArgs[0];
+                  if (v?.kind !== 'str') throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects str`);
+                  push({ kind: 'str', value: v.value.trim() });
+                  break;
+                }
+                case 'std::str::contains':
+                case 'str.contains': {
+                  const a = hostArgs[0];
+                  const b = hostArgs[1];
+                  if (a?.kind !== 'str' || b?.kind !== 'str') {
+                    throw new MvmRuntimeTrap('E_MVM_TYPE_ERROR', `${imp.symbol} expects (str, str)`);
+                  }
+                  push({ kind: 'bool', value: a.value.includes(b.value) });
+                  break;
+                }
+                default:
+                  throw new MvmRuntimeTrap('E_MVM_HOST_ERROR', `Unsupported pure intrinsic '${imp.symbol}'`);
+              }
+              break;
+            }
+
+            const typedHostArgs: HostTypedValue[] = hostArgs.map((arg) => {
+              if (arg.kind === 'void') return { tag: 'void', value: '' };
+              if (arg.kind === 'i64') return { tag: 'i64', value: arg.value.toString() };
+              if (arg.kind === 'f64') return { tag: 'f64', value: String(arg.value) };
+              if (arg.kind === 'bool') return { tag: 'bool', value: arg.value ? 'true' : 'false' };
+              if (arg.kind === 'str') return { tag: 'str', value: arg.value };
+              return { tag: 'str', value: heap.formatValue(arg) };
+            });
+
+            const hostRes = hostRegistry.invoke(imp.symbol, imp.capability, typedHostArgs, {
+              moduleName: mod.moduleName,
+              moduleRequires: mod.requires,
+              moduleProvides: mod.provides,
+              moduleDenies: mod.denies,
+              grantedCapabilities: granted,
+              virtualFiles: vfs,
+              stdout,
+              onConsoleLog: options.onConsoleLog,
+              networkHandler: options.networkHandler,
+              dbHandler: options.dbHandler,
+              fixedTimestampMs: options.fixedTimestampMs,
+              usage: hostUsage,
+              maxCallsOverride: options.maxHostCallsPerRun,
+              maxBytesOverride: options.maxHostBytesPerRun,
+            });
+
+            if (!hostRes.ok) {
+              throw new MvmRuntimeTrap(
+                hostRes.errorCode || 'E_MVM_HOST_ERROR',
+                hostRes.error || `Host call '${imp.symbol}' failed`
+              );
+            }
+
+            switch (hostRes.tag) {
+              case 'void':
                 push({ kind: 'void' });
                 break;
-              }
-              case 'time.now':
-              case 'std::time::now':
-              case 'std::time::now_ms': {
-                push({ kind: 'i64', value: BigInt(Date.now()) });
+              case 'i64':
+                push({ kind: 'i64', value: BigInt(hostRes.value) });
                 break;
-              }
-              case 'fs.read_text':
-              case 'std::fs::read_text': {
-                const path = hostArgs[0]?.kind === 'str' ? hostArgs[0].value : '';
-                if (!(path in vfs)) {
-                  throw new MvmRuntimeTrap('E_MVM_HOST_ERROR', `File '${path}' not found in virtual filesystem`);
-                }
-                push({ kind: 'str', value: vfs[path] });
+              case 'f64':
+                push({ kind: 'f64', value: Number(hostRes.value) });
                 break;
-              }
-              case 'fs.write_text':
-              case 'std::fs::write_text': {
-                const path = hostArgs[0]?.kind === 'str' ? hostArgs[0].value : '';
-                const content = hostArgs[1]?.kind === 'str' ? hostArgs[1].value : heap.formatValue(hostArgs[1] || { kind: 'void' });
-                vfs[path] = content;
-                push({ kind: 'bool', value: true });
+              case 'bool':
+                push({ kind: 'bool', value: hostRes.value === 'true' });
                 break;
-              }
-              case 'fs.exists':
-              case 'std::fs::exists': {
-                const path = hostArgs[0]?.kind === 'str' ? hostArgs[0].value : '';
-                push({ kind: 'bool', value: path in vfs });
+              case 'str':
+                push({ kind: 'str', value: hostRes.value });
                 break;
-              }
-              case 'net.get':
-              case 'std::net::get': {
-                const url = hostArgs[0]?.kind === 'str' ? hostArgs[0].value : '';
-                if (options.networkHandler) {
-                  push({ kind: 'str', value: options.networkHandler(url) });
-                } else {
-                  throw new MvmRuntimeTrap(
-                    'E_MVM_HOST_ERROR',
-                    `Synchronous network request to '${url}' blocked by host sandbox`
-                  );
-                }
-                break;
-              }
-              case 'db.query':
-              case 'std::db::query': {
-                const q = hostArgs[0]?.kind === 'str' ? hostArgs[0].value : '';
-                if (options.dbHandler) {
-                  push({ kind: 'str', value: options.dbHandler(q) });
-                } else {
-                  push({ kind: 'str', value: '[]' });
-                }
-                break;
-              }
-              case 'crypto.hash':
-              case 'std::crypto::sha256':
-              case 'std::crypto::hash': {
-                if (hostArgs.length !== 1 || hostArgs[0]?.kind !== 'str') {
-                  throw new MvmRuntimeTrap(
-                    'E_MVM_TYPE_ERROR',
-                    `${imp.symbol} expects a single str argument`
-                  );
-                }
-                push({ kind: 'str', value: sha256Utf8Hex(hostArgs[0].value) });
-                break;
-              }
-              default:
-                throw new MvmRuntimeTrap('E_MVM_HOST_ERROR', `Unsupported host intrinsic '${imp.symbol}'`);
             }
             break;
           }

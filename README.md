@@ -50,7 +50,7 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 - **[Formal Language Specification (`docs/LANGUAGE_SPEC.md`)](./docs/LANGUAGE_SPEC.md)** — Normative v1.0 specification covering all 26 language areas and formal EBNF grammars.
 - **[Bytecode Specification (`docs/BYTECODE_SPEC.md`)](./docs/BYTECODE_SPEC.md)** — Binary `.mbc` v1.0 header, section directory, constant pool, opcode table (`0x00`–`0x81`), and static verification rules.
 - **[Virtual Machine Specification (`docs/VM_SPEC.md`)](./docs/VM_SPEC.md)** — Rust MVM architecture (`mvm-core`, `mvm-cli`, `mvm-wasm`), memory model, resource bounds, and WASM host ABI.
-- **[Compiler Targets (`docs/COMPILER_TARGETS.md`)](./docs/COMPILER_TARGETS.md)** — Honest status, artifacts, and toolchain requirements for `mvm`, `web-js`, `wasm`, `native`, `solana-sbf`, and planned targets (`evm-solidity`, `move`, `ton-tact`).
+- **[Compiler Targets (`docs/COMPILER_TARGETS.md`)](./docs/COMPILER_TARGETS.md)** — Honest support levels, artifacts, execution engines, and host toolchain requirements across all 8 targets (`mvm`, `web-js`, `wasm`, `native`, `solana-sbf`, `evm-solidity`, `move`, `ton-tact`).
 - **[Standard Library (`docs/STANDARD_LIBRARY.md`)](./docs/STANDARD_LIBRARY.md)** — `std::*` modules, signatures, and required host capabilities.
 - **[Package & Dependency Management (`docs/PACKAGES.md`)](./docs/PACKAGES.md)** — Package configuration (`manifest.toml`), deterministic lockfile (`manifest.lock`), SemVer rules, and resolution.
 - **[Contribution Guide (`CONTRIBUTING.md`)](./CONTRIBUTING.md)** — Development standards, repository layout, and verification commands.
@@ -69,12 +69,14 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 # 1. Type-check TypeScript across manifest-core and Manifest Studio
 npm run lint
 
-# 2. Run Stage 6/7 Rust engine, canonical v1.0, Solana LiteSVM, Orchestrator, Editor & v1.0 upgrade test suites
+# 2. Run Stage 6/7/8/9 Rust engine, canonical v1.0, 8-target verification, stdlib & capability enforcement, Solana LiteSVM, Orchestrator, Editor & v1.0 upgrade test suites
 npm run manifest:test
 
-# 3. Run Stage 6 & Stage 7 verification suites directly
+# 3. Run Stage 6, Stage 7, Stage 8 & Stage 9 verification suites directly
 npm run manifest:test:stage6
 npm run manifest:test:stage7
+npm run manifest:test:stage8
+npm run manifest:test:stage9
 
 # 4. Run Track A & Batch 1 security/honesty regression suites
 npx tsx manifest-core/tests/run_track_a_tests.ts

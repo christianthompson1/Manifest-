@@ -5,6 +5,10 @@ import {
   SemanticStmt,
   SourceSpan,
 } from '../core/ast-v2.ts';
+import {
+  capabilityCovers,
+  capabilityOverlaps,
+} from '../runtime/host-providers.ts';
 import { lookupStdIntrinsic, SemanticDiagnostic } from './types.ts';
 
 export interface FunctionEffectAudit {
@@ -29,11 +33,7 @@ export interface CapabilityAuditReport {
   diagnostics: SemanticDiagnostic[];
 }
 
-export function capabilityCovers(declaredOrDenied: string, actualEffect: string): boolean {
-  if (!declaredOrDenied || !actualEffect) return false;
-  if (declaredOrDenied === actualEffect) return true;
-  return actualEffect.startsWith(`${declaredOrDenied}.`);
-}
+export { capabilityCovers };
 
 function capabilityMatches(declaredOrDenied: string, actualEffect: string): boolean {
   return capabilityCovers(declaredOrDenied, actualEffect);
@@ -47,11 +47,11 @@ function isDeniedBy(denied: string, actualEffect: string): boolean {
  * Performs static capability and transitive effect verification over a SemanticModule:
  * 1. Computes direct intrinsic effects of every function and top-level script.
  * 2. Computes fixed-point transitive closure over the call graph.
- * 3. Rejects conflicts between `requires` and `denies`.
+ * 3. Rejects conflicts between `requires` / `provides` and `denies` (hierarchically).
  * 4. Rejects any direct or transitive effect forbidden by `denies`.
  * 5. Rejects undeclared effects on functions that specify `effects(...)` or `pure`.
  * 6. Rejects privileged effects (`fs.*`, `net`, `db`, `time`, `crypto`, `env`) or any effect
- *    outside an explicit `requires [...]` declaration.
+ *    outside an explicit `requires [...]` declaration (`provides` NEVER self-escalates).
  */
 export function analyzeCapabilitiesAndEffects(module: SemanticModule): CapabilityAuditReport {
   const diagnostics: SemanticDiagnostic[] = [];
@@ -59,10 +59,10 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
   const provides = module.capabilities.provides.map((p) => p.name);
   const denies = module.capabilities.denies.map((d) => d.name);
 
-  // 1. Check `requires` vs `denies` contradictions
+  // 1a. Check `requires` vs `denies` contradictions (bidirectional overlap)
   for (const req of module.capabilities.requires) {
     for (const den of module.capabilities.denies) {
-      if (isDeniedBy(den.name, req.name)) {
+      if (capabilityOverlaps(den.name, req.name)) {
         diagnostics.push({
           code: 'E_CAPABILITY_CONTRADICTION',
           severity: 'error',
@@ -70,6 +70,22 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
           line: req.span.line,
           column: req.span.column,
           file: req.span.file,
+        });
+      }
+    }
+  }
+
+  // 1b. Check `provides` vs `denies` contradictions (provides cannot grant or coexist with denied capability)
+  for (const prov of module.capabilities.provides) {
+    for (const den of module.capabilities.denies) {
+      if (capabilityOverlaps(den.name, prov.name)) {
+        diagnostics.push({
+          code: 'E_CAPABILITY_CONTRADICTION',
+          severity: 'error',
+          message: `Capability '${prov.name}' cannot be both provided and denied ('${den.name}')`,
+          line: prov.span.line,
+          column: prov.span.column,
+          file: prov.span.file,
         });
       }
     }
@@ -226,6 +242,61 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
     valid: !diagnostics.some((d) => d.severity === 'error'),
     diagnostics,
   };
+}
+
+/**
+ * Audits cross-module capability contracts across an ordered list of modules in a workspace graph:
+ * - Audits each module's own capability rules independently (never letting parent `provides` suppress child checks).
+ * - Rejects cross-module contradictions where one module denies a capability that another requires or provides.
+ */
+export function auditLinkedModuleGraphCapabilities(
+  orderedModules: SemanticModule[]
+): SemanticDiagnostic[] {
+  const diagnostics: SemanticDiagnostic[] = [];
+
+  for (const mod of orderedModules) {
+    if (mod.moduleName.startsWith('std.')) continue;
+    const rep = analyzeCapabilitiesAndEffects(mod);
+    diagnostics.push(...rep.diagnostics);
+  }
+
+  if (orderedModules.length > 1) {
+    for (const reqMod of orderedModules) {
+      for (const denMod of orderedModules) {
+        if (reqMod === denMod) continue;
+        for (const req of reqMod.capabilities.requires) {
+          for (const den of denMod.capabilities.denies) {
+            if (capabilityOverlaps(den.name, req.name)) {
+              diagnostics.push({
+                code: 'E_CAPABILITY_CONTRADICTION',
+                severity: 'error',
+                message: `Cross-module capability conflict: module '${reqMod.moduleName}' requires '${req.name}', but module '${denMod.moduleName}' explicitly denies '${den.name}'`,
+                line: req.span.line,
+                column: req.span.column,
+                file: req.span.file,
+              });
+            }
+          }
+        }
+        for (const prov of reqMod.capabilities.provides) {
+          for (const den of denMod.capabilities.denies) {
+            if (capabilityOverlaps(den.name, prov.name)) {
+              diagnostics.push({
+                code: 'E_CAPABILITY_CONTRADICTION',
+                severity: 'error',
+                message: `Cross-module capability conflict: module '${reqMod.moduleName}' provides '${prov.name}', but module '${denMod.moduleName}' explicitly denies '${den.name}'`,
+                line: prov.span.line,
+                column: prov.span.column,
+                file: prov.span.file,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return diagnostics;
 }
 
 function collectStmtsEffects(

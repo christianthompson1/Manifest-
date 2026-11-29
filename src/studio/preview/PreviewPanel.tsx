@@ -7,7 +7,7 @@
  * Styled with VS Code Dark Modern matte aesthetic (#1f1f1f canvas, #181818 panels, #2d2d2d borders).
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   RotateCcw,
   Sparkles,
@@ -33,7 +33,7 @@ import {
 import { BuildResult } from '../types.ts';
 import { UnifiedExecutionResult } from '../execution/execution-types.ts';
 import { runManifestPipeline, decodeMbcFileContent } from '../compiler-service.ts';
-import { executeMbcInRustVm } from '../../../manifest-core/src/index.ts';
+import { executeMbcInRustVm, decodeMbcContainer, capabilityCovers } from '../../../manifest-core/src/index.ts';
 import { AnchorGenerator } from '../../../manifest-core/src/solana/anchor-generator.ts';
 import { SolanaSimulator } from '../../../manifest-core/src/solana/solana-simulator.ts';
 import { escapeHtml, escapeInlineJsForScriptTag } from '../utils/security-sanitize.ts';
@@ -219,11 +219,11 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
 
       if (data.type === 'preview-console') {
         const line = `[${String(data.level || 'log').toUpperCase()}] ${String(data.payload || '')}`;
-        setPreviewLogs((prev) => [...prev, line]);
+        setPreviewLogs((prev) => [...prev.slice(-499), line]);
         onOutputMessage?.(line);
       } else if (data.type === 'manifest-output') {
         const line = String(data.payload);
-        setPreviewLogs((prev) => [...prev, line]);
+        setPreviewLogs((prev) => [...prev.slice(-499), line]);
         onOutputMessage?.(line);
       } else if (data.type === 'manifest-state') {
         if (data.payload && typeof data.payload === 'object') {
@@ -231,7 +231,7 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
         }
       } else if (data.type === 'manifest-event') {
         setFiredEvents((prev) => [
-          ...prev,
+          ...prev.slice(-499),
           { name: String(data.payload || 'event'), timestamp: Date.now() },
         ]);
       } else if (data.type === 'manifest-playground-compile') {
@@ -284,9 +284,17 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
               if (d.hint) lines.push(`  Hint: ${d.hint}`);
             }
           } else if (effectiveTarget === 'mvm' && res.mbcBytes) {
+            const decodedPlayground = decodeMbcContainer(res.mbcBytes);
+            const consoleDenied = decodedPlayground.denies.some((d) => capabilityCovers(d, 'console'));
+            const playgroundCaps =
+              decodedPlayground.requires.length === 0 && !consoleDenied
+                ? ['console']
+                : decodedPlayground.requires.filter(
+                    (r) => capabilityCovers('console', r) && !decodedPlayground.denies.some((d) => capabilityCovers(d, r))
+                  );
             const vmRes = await executeMbcInRustVm(res.mbcBytes, {
               entryFunction: 'main',
-              grantedCapabilities: ['console'],
+              grantedCapabilities: playgroundCaps,
               maxSteps: 200_000,
             });
             const totalMs = Math.round(performance.now() - t0);
@@ -414,10 +422,11 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
     onClearConsole?.();
   };
 
-  // Generate self-contained HTML for FULL APPLICATION preview
-  const generatePreviewSrcDoc = () => {
-    return generatePreviewDocument(buildResult, executionResult);
-  };
+  // Memoize self-contained HTML for FULL APPLICATION preview (avoids double generation per render)
+  const previewSrcDoc = useMemo(
+    () => generatePreviewDocument(buildResult, executionResult),
+    [buildResult, executionResult]
+  );
 
   // Generate Rust Anchor code preview for Solana projects or tabs
   const getRustGeneratedCode = (): string => {
@@ -618,11 +627,11 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
           </div>
         ) : (
           <div className="flex-1 w-full h-full relative bg-[#1f1f1f]">
-            {generatePreviewSrcDoc() ? (
+            {previewSrcDoc ? (
               <iframe
                 key={`${reloadKey}-${executionResult?.timestamp || buildResult?.timestamp || 0}`}
                 ref={iframeRef}
-                srcDoc={generatePreviewSrcDoc()}
+                srcDoc={previewSrcDoc}
                 sandbox="allow-scripts"
                 className="w-full h-full border-none bg-[#1f1f1f]"
                 title="Manifest Full Application Preview"

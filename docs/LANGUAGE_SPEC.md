@@ -244,21 +244,23 @@ Functions may be annotated `async fn` / `ASYNC FUNCTION` and expressions may use
 
 ## 20. Capability & Verifiable Effect System
 
-Every host-interacting operation belongs to a named capability domain:
+Every host-interacting operation belongs to an authoritative capability domain in `HostProviderRegistry`:
 - `console` — Standard output (`print`, `println`, `SHOW`, `console.print`, `std::io::println`)
-- `fs.read` — Workspace/host file reads (`fs.read_text`, `std::fs::read_text`)
+- `fs.read` — Workspace/host file reads & existence checks (`fs.read_text`, `fs.exists`, `std::fs::read_text`, `std::fs::exists`)
 - `fs.write` — Workspace/host file writes (`fs.write_text`, `std::fs::write_text`)
 - `net` — Outbound HTTP/network requests (`net.get`, `std::net::get`, `fetch`)
-- `db` — Key-value / query storage (`db.query`, `std::db::query`)
+- `db` — Structured/query storage (`db.query`, `std::db::query`)
 - `time` — Wall-clock timestamps (`time.now`, `std::time::now`)
 - `crypto` — Cryptographic hashing (`crypto.hash`, `std::crypto::sha256`)
 
-### 20.1 Static Verification Rules (`capability-analyzer.ts`)
-1. **Contradiction Check (`E_CAP_CONFLICT`)**: A capability cannot appear in both `requires` and `denies`.
-2. **Transitive Call-Graph Closure**: Direct intrinsic effects of each function are propagated across the call graph until a fixed point is reached (`inferredEffects`).
-3. **Explicit Denial (`E_CAP_DENIED`)**: If a module declares `denies [net]`, any direct or transitive `net` effect anywhere in the module fails compilation.
-4. **Module Capability Boundary (`E_CAP_UNDECLARED`)**: Privileged effects (`fs.read`, `fs.write`, `net`, `db`, `time`, `crypto`)—and any effect when `requires [...]` is present—must be covered by `requires` (prefix-aware: `requires [fs]` covers `fs.read` and `fs.write`).
-5. **Function Effect Contract (`E_EFFECT_VIOLATION`)**: If a function declares `effects(console)` (or `effects(pure)`), any inferred direct or transitive effect outside that list fails compilation.
+### 20.1 Static Verification Rules (`capability-analyzer.ts` & `capabilities.rs`)
+1. **Hierarchical Matching (`capabilityCovers` / `capabilityOverlaps`)**: Dot-delimited parent capabilities cover their children (`fs` covers `fs.read` and `fs.write`), while sibling (`fs.read` vs `fs.write`), child-to-parent (`fs.read` vs `fs`), and partial-identifier (`fs_extra` vs `fs`) matches never apply.
+2. **Contradiction Check (`E_CAP_CONFLICT` / `E_CAPABILITY_CONTRADICTION`)**: Neither `requires` nor `provides` may overlap `denies` within a module or across imported modules in the same workspace dependency graph.
+3. **`provides` Metadata Non-Escalation**: `provides [...]` / `PROVIDES ...` declares module-provided service metadata only; it never substitutes for `requires` and never bypasses `denies` or host `grantedCapabilities`.
+4. **Transitive Call-Graph Closure**: Direct intrinsic effects of each function are propagated across the call graph until a fixed point is reached (`inferredEffects`).
+5. **Explicit Denial (`E_CAP_DENIED`)**: If a module (or any imported dependency) declares `denies [net]`, any direct or transitive `net` effect fails compilation. Even `denies [console]` overrides default implicit console output.
+6. **Module Capability Boundary (`E_CAP_UNDECLARED`)**: Privileged effects (`fs.read`, `fs.write`, `net`, `db`, `time`, `crypto`)—and any effect when `requires [...]` is non-empty—must be covered by `requires`.
+7. **Function Effect Contract (`E_EFFECT_VIOLATION`)**: If a function declares `effects(console)` (or `effects(pure)`), any inferred direct or transitive effect outside that list fails compilation.
 
 ---
 

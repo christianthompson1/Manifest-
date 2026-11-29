@@ -7,6 +7,8 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  buildEvmSolidityTarget,
+  buildTonTactTarget,
   checkManifestSource,
   compileManifestV1,
   isSolanaProgramSource,
@@ -14,7 +16,11 @@ import {
 } from './manifest-core/src/index.ts';
 import { LiteSVMRunner } from './manifest-core/src/solana/litesvm-runner.ts';
 import { AnchorGenerator } from './manifest-core/src/solana/anchor-generator.ts';
+import { compileSolanaProgramSource } from './manifest-core/src/solana/solana-compiler.ts';
 import { validateSolanaRpcRequest } from './manifest-core/src/solana/rpc-policy.ts';
+import { compileAndRunEvmNode } from './manifest-core/src/targets/evm-toolchain.ts';
+import { compileAndRunTonNode } from './manifest-core/src/targets/ton-toolchain.ts';
+import { compileMoveNode } from './manifest-core/src/targets/move-toolchain.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,7 +29,17 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const isProd = process.env.NODE_ENV === 'production';
 
 // Compile Endpoint with strict target allowlist, payload size limits, and non-blocking timeout
-const ALLOWED_COMPILE_TARGETS = new Set(['mvm', 'web-js', 'wasm', 'ir', 'check', 'solana-sbf']);
+const ALLOWED_COMPILE_TARGETS = new Set([
+  'mvm',
+  'web-js',
+  'wasm',
+  'ir',
+  'check',
+  'solana-sbf',
+  'evm-solidity',
+  'move',
+  'ton-tact',
+]);
 
 export interface ManifestServerOptions {
   fetchImpl?: typeof fetch;
@@ -154,7 +170,7 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
 
   app.post('/api/compile', async (req: Request, res: Response) => {
     try {
-      const { source, target = 'mvm', profile } = req.body;
+      const { source, target = 'mvm', profile, execute = false } = req.body;
       if (!source || typeof source !== 'string') {
         return res.status(400).json({ error: 'Source code string is required' });
       }
@@ -190,9 +206,169 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
           optimize: true,
         });
 
+        const baseArtifacts = compiled.artifacts.map((art) => ({
+          filename: art.filename,
+          mimeType: art.mimeType,
+          isBinary: art.isBinary,
+          text: art.text,
+          byteLength: art.bytes?.byteLength ?? 0,
+        }));
+
+        if (compiled.target.id === 'evm-solidity' && compiled.success && compiled.mir) {
+          const evmRes = await compileAndRunEvmNode(compiled.mir, { execute: Boolean(execute) });
+          const contractBase = buildEvmSolidityTarget(compiled.mir).contractName;
+          const evmArtifacts = [
+            ...baseArtifacts,
+            ...(evmRes.abi
+              ? [
+                  {
+                    filename: `build/${contractBase}.abi.json`,
+                    mimeType: 'application/json',
+                    isBinary: false,
+                    text: JSON.stringify(evmRes.abi, null, 2),
+                    byteLength: 0,
+                  },
+                ]
+              : []),
+            ...(evmRes.bytecodeHex
+              ? [
+                  {
+                    filename: `build/${contractBase}.bin`,
+                    mimeType: 'text/plain',
+                    isBinary: false,
+                    text: evmRes.bytecodeHex,
+                    byteLength: evmRes.bytecodeHex.length / 2,
+                  },
+                ]
+              : []),
+          ];
+          const ok = Boolean(evmRes.success && (!execute || !evmRes.reverted));
+          return {
+            success: ok,
+            target: compiled.target,
+            supportLevel: compiled.supportLevel,
+            compileStatus: evmRes.compileStatus,
+            validationStatus: evmRes.validationStatus,
+            executionStatus: evmRes.executionStatus,
+            resolvedProfile: compiled.resolvedProfile,
+            diagnostics: evmRes.diagnostics,
+            irText: compiled.irText,
+            capabilityAudit: compiled.capabilityAudit,
+            solidityCode: compiled.solidityCode,
+            bytecodeHex: evmRes.bytecodeHex,
+            abi: evmRes.abi,
+            execution: execute
+              ? {
+                  executed: evmRes.executed,
+                  contractAddress: evmRes.contractAddress,
+                  returnValue: evmRes.returnValue,
+                  logs: evmRes.logs,
+                  gasUsed: evmRes.gasUsed,
+                  reverted: evmRes.reverted,
+                  revertReason: evmRes.revertReason,
+                }
+              : undefined,
+            artifacts: evmArtifacts,
+          };
+        }
+
+        if (compiled.target.id === 'ton-tact' && compiled.success && compiled.mir) {
+          const tonRes = await compileAndRunTonNode(compiled.mir, { execute: Boolean(execute) });
+          const contractBase = buildTonTactTarget(compiled.mir).contractName;
+          const tonArtifacts = [
+            ...baseArtifacts,
+            ...(tonRes.codeBoc
+              ? [
+                  {
+                    filename: `build/${contractBase}.code.boc`,
+                    mimeType: 'application/octet-stream',
+                    isBinary: true,
+                    byteLength: tonRes.codeBoc.byteLength,
+                  },
+                ]
+              : []),
+            ...(tonRes.abiJson
+              ? [
+                  {
+                    filename: `build/${contractBase}.abi.json`,
+                    mimeType: 'application/json',
+                    isBinary: false,
+                    text: tonRes.abiJson,
+                    byteLength: tonRes.abiJson.length,
+                  },
+                ]
+              : []),
+            ...(tonRes.funcCode
+              ? [
+                  {
+                    filename: `build/${contractBase}.code.fc`,
+                    mimeType: 'text/plain',
+                    isBinary: false,
+                    text: tonRes.funcCode,
+                    byteLength: tonRes.funcCode.length,
+                  },
+                ]
+              : []),
+          ];
+          const ok = Boolean(tonRes.success && (!execute || !tonRes.aborted));
+          return {
+            success: ok,
+            target: compiled.target,
+            supportLevel: compiled.supportLevel,
+            compileStatus: tonRes.compileStatus,
+            validationStatus: tonRes.validationStatus,
+            executionStatus: tonRes.executionStatus,
+            resolvedProfile: compiled.resolvedProfile,
+            diagnostics: tonRes.diagnostics,
+            irText: compiled.irText,
+            capabilityAudit: compiled.capabilityAudit,
+            tactCode: compiled.tactCode,
+            funcCode: tonRes.funcCode,
+            abiJson: tonRes.abiJson,
+            codeBocLength: tonRes.codeBoc?.byteLength ?? 0,
+            execution: execute
+              ? {
+                  executed: tonRes.executed,
+                  contractAddress: tonRes.contractAddress,
+                  returnValue: tonRes.returnValue,
+                  logs: tonRes.debugLogs,
+                  gasUsed: tonRes.gasUsed,
+                  tvmExitCode: tonRes.tvmExitCode,
+                  aborted: tonRes.aborted,
+                  abortReason: tonRes.abortReason,
+                }
+              : undefined,
+            artifacts: tonArtifacts,
+          };
+        }
+
+        if (compiled.target.id === 'move' && compiled.success && compiled.mir) {
+          const mvRes = compileMoveNode(compiled.mir);
+          return {
+            success: mvRes.success,
+            target: compiled.target,
+            supportLevel: compiled.supportLevel,
+            compileStatus: mvRes.compileStatus,
+            validationStatus: mvRes.validationStatus,
+            executionStatus: mvRes.executionStatus,
+            resolvedProfile: compiled.resolvedProfile,
+            diagnostics: mvRes.diagnostics,
+            irText: compiled.irText,
+            capabilityAudit: compiled.capabilityAudit,
+            moveCode: compiled.moveCode,
+            moveToml: compiled.moveToml,
+            reason: mvRes.reason,
+            artifacts: baseArtifacts,
+          };
+        }
+
         return {
           success: compiled.success,
           target: compiled.target,
+          supportLevel: compiled.supportLevel,
+          compileStatus: compiled.compileStatus,
+          validationStatus: compiled.validationStatus,
+          executionStatus: compiled.executionStatus,
           resolvedProfile: compiled.resolvedProfile,
           diagnostics: compiled.diagnostics,
           irText: compiled.irText,
@@ -200,19 +376,16 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
           capabilityAudit: compiled.capabilityAudit,
           jsCode: compiled.jsCode,
           rustCode: compiled.rustCode,
+          solidityCode: compiled.solidityCode,
+          moveCode: compiled.moveCode,
+          tactCode: compiled.tactCode,
           idlJson: compiled.idlJson,
-          artifacts: compiled.artifacts.map((art) => ({
-            filename: art.filename,
-            mimeType: art.mimeType,
-            isBinary: art.isBinary,
-            text: art.text,
-            byteLength: art.bytes?.byteLength ?? 0,
-          })),
+          artifacts: baseArtifacts,
         };
       })();
 
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Compilation timed out after 10000ms')), 10000)
+        setTimeout(() => reject(new Error('Compilation timed out after 25000ms')), 25000)
       );
 
       const result = await Promise.race([compilePromise, timeoutPromise]);
@@ -244,13 +417,14 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
         });
       }
 
+      const solCompiled = compileSolanaProgramSource(source);
       const parsed = parseSolanaProgramSource(source);
-      const errors = parsed.diagnostics.filter((d) => d.severity === 'error');
-      if (!parsed.program || errors.length > 0) {
+      const errors = solCompiled.diagnostics.filter((d) => d.severity === 'error');
+      if (!solCompiled.success || !parsed.program || errors.length > 0) {
         return res.status(400).json({
           success: false,
-          error: errors.map((d) => d.message).join('; ') || 'Failed to parse Solana PROGRAM declaration.',
-          diagnostics: parsed.diagnostics,
+          error: errors.map((d) => d.message).join('; ') || 'Failed to validate Solana PROGRAM declaration.',
+          diagnostics: solCompiled.diagnostics,
         });
       }
 

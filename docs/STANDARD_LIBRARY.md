@@ -1,11 +1,12 @@
 # Manifest Standard Library Specification (`std`) — Version 1.0
 
 **Implementation Reference:**
-- Static signatures & capabilities: `manifest-core/src/semantics/types.ts` (`STD_INTRINSICS`)
-- Rust MVM execution: `mvm/crates/mvm-core/src/host.rs`
-- Reference evaluator & Web/Native targets: `manifest-core/src/runtime/semantic-evaluator.ts`, `manifest-core/src/targets/`
+- Authoritative host provider registry & schemas: `manifest-core/src/runtime/host-providers.ts` (`HostProviderRegistry`, `AUTHORITATIVE_HOST_PROVIDERS`)
+- Static signatures & virtual stdlib modules: `manifest-core/src/semantics/types.ts` (`STD_INTRINSICS`), `manifest-core/src/stdlib/std-modules.ts`
+- Rust compiler & MVM host implementation: `mvm/crates/manifest-compiler/src/{stdlib.rs,types.rs}`, `mvm/crates/mvm-core/src/host.rs`
+- Reference evaluator & target backends: `manifest-core/src/runtime/semantic-evaluator.ts`, `manifest-core/src/vm/mvm-interpreter.ts`, `manifest-core/src/targets/`
 
-Every standard library function in Manifest has an explicit **static type signature** and an explicit **capability requirement** (`pure` or a named host capability).
+Every standard library function in Manifest has an explicit **static type signature** and an explicit **capability requirement** (`pure` or a named hierarchical host capability). Side-effecting host intrinsics are governed by formal `HostProviderDescriptor` contracts (`maxCallsPerRun`, `maxPayloadBytes`, determinism/offline flags, and argument/return schema checks).
 
 ---
 
@@ -29,7 +30,7 @@ Pure intrinsics require **zero** module capabilities and may be called inside `p
 | `std::math::max` | `max`, `math.max`, `std::math::max` | `(i64, i64) -> i64` | Larger of two `i64` integers. |
 | `std::math::sqrt` | `sqrt`, `math.sqrt`, `std::math::sqrt` | `(f64) -> f64` | IEEE-754 square root. |
 
-### 1.3 Strings & Collections (`std::str`)
+### 1.3 Strings & Collections (`std::str`, `std::collections`)
 | Canonical Symbol | Accepted Call Aliases | Signature | Semantics |
 |---|---|---|---|
 | `std::str::len` | `len`, `str.len`, `std::str::len` | `(str \| Array<T>) -> i64` | UTF-8 character count of string or element count of `Array<T>`. |
@@ -37,39 +38,54 @@ Pure intrinsics require **zero** module capabilities and may be called inside `p
 | `std::str::lower` | `str.lower`, `std::str::lower` | `(str) -> str` | Converts ASCII/Unicode string to lowercase. |
 | `std::str::trim` | `str.trim`, `std::str::trim` | `(str) -> str` | Strips leading and trailing whitespace. |
 | `std::str::contains` | `str.contains`, `std::str::contains` | `(str, str) -> bool` | Returns `true` if haystack contains needle substring. |
+| `std::collections::stack_len` | `import { stack_len } from "std::collections"` | `(Array<i64>) -> i64` | Returns array stack element count (`len(items)`). |
+
+> **Prebuilt WASM Sync Note:** `std::collections::stack_len` and `fs.exists` are fixed/added across TypeScript semantics, MIR, `MvmInterpreter`, `web-js`, `native`, and the Rust source crates (`mvm/crates/manifest-compiler`, `mvm/crates/mvm-core`). In environments without `cargo`/`wasm-pack`, the prebuilt `public/wasm/mvm_wasm.wasm` binary retains the prior bundled compiler table until rebuilt via `npm run mvm:build:wasm`.
 
 ---
 
-## 2. Capability-Gated Host Namespaces
+## 2. Capability-Gated Host Providers (`HostProviderRegistry`)
 
-Calling any function below requires:
-1. The module must permit the capability (`requires [<cap>]` and not `denies [<cap>]`).
-2. If the enclosing function declares an explicit `effects(...)` list, `<cap>` must be included.
-3. At runtime, the host environment (`mvm` CLI `--cap` or Studio workspace) must grant `<cap>`.
+Calling any host intrinsic below requires:
+1. The module must permit the capability via `requires [<cap>]` and must NOT declare an overlapping `denies [<cap>]`. **`provides` metadata never authorizes a capability or substitutes for `requires`.**
+2. If the enclosing function declares an explicit `effects(...)` list, `<cap>` (or a parent capability such as `fs` covering `fs.read`) must be included.
+3. At runtime, `HostProviderRegistry` validates `.mbc` import contracts, enforces host `grantedCapabilities`, checks argument/return schemas, validates VFS paths, and meters per-run call and payload byte quotas (`E_MVM_HOST_QUOTA`).
 
-### 2.1 Console I/O (`std::io` — Capability: `console`)
+| Provider ID | Capability | Deterministic | Offline Available | Default Quotas (Calls / Payload Bytes per Run) |
+|---|---|---|---|---|
+| `console` | `console` | Yes | Yes | `10,000` calls / `1 MiB` |
+| `time` | `time` | No (`fixedTimestampMs` for replay) | Yes | `10,000` calls / `64 KiB` |
+| `fs` | `fs.read`, `fs.write` | Yes | Yes | `5,000` calls / `4 MiB` |
+| `crypto` | `crypto` | Yes | Yes | `10,000` calls / `4 MiB` |
+| `net` | `net` | No | No (requires `networkHandler`) | `256` calls / `1 MiB` |
+| `db` | `db` | No | No (requires `dbHandler`) | `1,000` calls / `1 MiB` |
+
+### 2.1 Console I/O (`std::io` — Provider: `console`, Capability: `console`)
 | Canonical Symbol | Accepted Call Aliases | Signature | Semantics |
 |---|---|---|---|
-| `console.print` | `print`, `println`, `console.print`, `std::io::print`, `std::io::println`, Beginner `SHOW expr` | `(any...) -> void` | Appends formatted line to VM/preview standard output stream. |
+| `console.print` | `print`, `println`, `console.print`, `std::io::print`, `std::io::println`, Beginner `SHOW expr` | `(any...) -> void` | Appends formatted line to bounded VM/preview standard output stream. |
 
-### 2.2 Time (`std::time` — Capability: `time`)
+### 2.2 Time (`std::time` — Provider: `time`, Capability: `time`)
 | Canonical Symbol | Accepted Call Aliases | Signature | Semantics |
 |---|---|---|---|
-| `time.now` | `time.now`, `std::time::now` | `() -> i64` | Returns current Unix epoch timestamp in milliseconds (`i64`). |
+| `time.now` | `time.now`, `std::time::now`, `std::time::now_ms` | `() -> i64` | Returns current Unix epoch timestamp in milliseconds (`i64`) or deterministic host `fixedTimestampMs`. |
 
-### 2.3 Sandboxed Filesystem (`std::fs` — Capabilities: `fs.read`, `fs.write`)
+### 2.3 Sandboxed Virtual Filesystem (`std::fs` — Provider: `fs`, Capabilities: `fs.read`, `fs.write`)
+Paths must be non-empty workspace-relative paths; NUL bytes (`\0`), absolute/drive prefixes (`/`, `\`, `C:`), and parent traversal segments (`..`) fail deterministically with `E_MVM_HOST_UNSAFE_PATH`. Granting `fs.read` does **not** permit `fs.write` (and vice versa); parent capability `fs` covers both.
+
 | Canonical Symbol | Accepted Call Aliases | Capability | Signature | Semantics |
 |---|---|---|---|---|
-| `fs.read_text` | `fs.read_text`, `std::fs::read_text` | `fs.read` | `(str) -> str` | Reads UTF-8 file from virtual workspace FS (Studio/WASM) or sandboxed host path (CLI). |
-| `fs.write_text` | `fs.write_text`, `std::fs::write_text` | `fs.write` | `(str, str) -> bool` | Writes UTF-8 content to virtual workspace FS or host path when `fs.write` is granted. |
+| `fs.read_text` | `fs.read_text`, `std::fs::read_text` | `fs.read` | `(str) -> str` | Reads UTF-8 file from sandboxed workspace VFS. |
+| `fs.exists` | `fs.exists`, `std::fs::exists` | `fs.read` | `(str) -> bool` | Returns `true` when workspace VFS path exists. |
+| `fs.write_text` | `fs.write_text`, `std::fs::write_text` | `fs.write` | `(str, str) -> bool` | Writes UTF-8 content to sandboxed workspace VFS when `fs.write` (or `fs`) is granted. |
 
-### 2.4 Cryptographic Primitives (`std::crypto` — Capability: `crypto`)
+### 2.4 Cryptographic Primitives (`std::crypto` — Provider: `crypto`, Capability: `crypto`)
 | Canonical Symbol | Accepted Call Aliases | Signature | Semantics |
 |---|---|---|---|
-| `crypto.hash` | `crypto.hash`, `std::crypto::sha256`, `std::crypto::hash` | `(str) -> str` | Computes deterministic FIPS 180-4 **SHA-256** lowercase hex digest (implemented natively in safe Rust inside `mvm-core/src/host.rs`). |
+| `crypto.hash` | `crypto.hash`, `std::crypto::sha256`, `std::crypto::hash` | `(str) -> str` | Computes deterministic FIPS 180-4 **SHA-256** lowercase hex digest (`E_MVM_TYPE_ERROR` on non-string input). |
 
-### 2.5 Network & Storage (`std::net`, `std::db` — Capabilities: `net`, `db`)
+### 2.5 Network & Database (`std::net`, `std::db` — Providers: `net`, `db`, Capabilities: `net`, `db`)
 | Canonical Symbol | Accepted Call Aliases | Capability | Signature | Semantics |
 |---|---|---|---|---|
-| `net.get` | `net.get`, `std::net::get`, `fetch` | `net` | `(str) -> str` | Performs host-mediated HTTP GET only when `net` is both declared and granted by host. |
-| `db.query` | `db.query`, `std::db::query` | `db` | `(str) -> str` | Executes host-mediated key/query lookup when `db` is declared and granted. |
+| `net.get` | `net.get`, `std::net::get`, `fetch` | `net` | `(str) -> str` | Performs synchronous HTTP GET only when `net` is declared, granted, and `networkHandler` is configured; otherwise fails with `E_MVM_PROVIDER_UNAVAILABLE` (never emits synthetic `200 OK` data). |
+| `db.query` | `db.query`, `std::db::query` | `db` | `(str) -> str` | Executes query only when `db` is declared, granted, and `dbHandler` is configured; otherwise fails with `E_MVM_PROVIDER_UNAVAILABLE` (never returns mock `'[]'`). |

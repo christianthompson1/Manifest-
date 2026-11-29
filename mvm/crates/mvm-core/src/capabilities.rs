@@ -23,6 +23,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "crypto.hash",
     "env",
     "process",
+    "ui",
 ];
 
 pub fn is_valid_capability_name(cap: &str) -> bool {
@@ -71,6 +72,10 @@ pub fn capability_covers(held: &str, required: &str) -> bool {
             | ("db", "db.query")
             | ("crypto", "crypto.hash")
     )
+}
+
+pub fn capability_overlaps(a: &str, b: &str) -> bool {
+    capability_covers(a, b) || capability_covers(b, a)
 }
 
 #[derive(Debug, Clone)]

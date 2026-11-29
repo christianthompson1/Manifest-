@@ -118,6 +118,9 @@ export interface BuildResult {
   target: string;
   targetId?: string;
   targetStatus?: string;
+  compileStatus?: string;
+  validationStatus?: string;
+  executionStatus?: string;
   syntaxProfile?: 'beginner' | 'professional';
   artifacts: BuildArtifact[];
   diagnostics: StudioDiagnostic[];

@@ -441,7 +441,14 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
                       <option value="auto">Automatic (MVM for v1.0 / Web for UI)</option>
                       {COMPILER_TARGETS.map((t) => (
                         <option key={t.id} value={t.id} disabled={t.status === 'planned'}>
-                          {t.name}{t.status === 'planned' ? ' (Planned)' : t.status === 'requires-toolchain' ? ' (Host rustc)' : ''}
+                          {t.name}
+                          {t.id === 'native'
+                            ? ' (Host rustc)'
+                            : t.id === 'move'
+                              ? ' (Host Move CLI)'
+                              : t.status === 'planned'
+                                ? ' (Planned)'
+                                : ''}
                         </option>
                       ))}
                     </select>
@@ -538,10 +545,10 @@ export const ProjectSettingsModal: React.FC<ProjectSettingsModalProps> = ({
                     tgt.status === 'available'
                       ? 'Available (Offline Ready)'
                       : tgt.status === 'available-with-limitations'
-                      ? 'Available (Subset / Local Simulation)'
+                      ? `Available (Subset${tgt.id === 'evm-solidity' || tgt.id === 'ton-tact' ? ' / Server & CLI VM' : ''})`
                       : tgt.status === 'requires-toolchain'
-                      ? 'Emits Rust Source (Binary Requires Host rustc)'
-                      : 'Planned (Not Implemented in v1.0)';
+                      ? `Source Emitted (Requires ${tgt.requiredToolchains[0] || 'Host Toolchain'})`
+                      : 'Planned (Not Implemented)';
                   return (
                     <div key={tgt.id} className="p-2.5 rounded-lg bg-[#1f1f1f] border border-[#2d2d2d] space-y-1">
                       <div className="flex items-center justify-between">

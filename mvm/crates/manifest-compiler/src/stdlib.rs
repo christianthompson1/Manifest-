@@ -149,7 +149,7 @@ pub struct StackItem {
 }
 
 pub fn stack_len(items: Array<i64>) -> i64 {
-  return items.len();
+  return len(items);
 }
 "#,
     },

@@ -129,15 +129,25 @@ export async function runManifestPipeline(
     const textContent = art.text || '';
     const fileType = art.filename.endsWith('.rs')
       ? 'rust'
-      : art.filename.endsWith('.js')
-        ? 'javascript'
-        : art.filename.endsWith('.html')
-          ? 'html'
-          : art.filename.endsWith('.json')
-            ? 'json'
-            : art.filename.endsWith('.toml')
-              ? 'toml'
-              : 'text';
+      : art.filename.endsWith('.sol')
+        ? 'solidity'
+        : art.filename.endsWith('.move')
+          ? 'move'
+          : art.filename.endsWith('.tact')
+            ? 'tact'
+            : art.filename.endsWith('.fc')
+              ? 'func'
+              : art.filename.endsWith('.wat')
+                ? 'wat'
+                : art.filename.endsWith('.js')
+                  ? 'javascript'
+                  : art.filename.endsWith('.html')
+                    ? 'html'
+                    : art.filename.endsWith('.json') || art.filename.endsWith('.map')
+                      ? 'json'
+                      : art.filename.endsWith('.toml')
+                        ? 'toml'
+                        : 'text';
     return {
       fileName: art.filename,
       fileType,
@@ -149,6 +159,9 @@ export async function runManifestPipeline(
   const primaryTextOutput =
     v1Res.jsCode ||
     v1Res.rustCode ||
+    v1Res.solidityCode ||
+    v1Res.moveCode ||
+    v1Res.tactCode ||
     v1Res.watText ||
     v1Res.disassembly ||
     v1Res.irText;
@@ -170,6 +183,9 @@ export async function runManifestPipeline(
     target: effectiveTarget,
     targetId: v1Res.target.id,
     targetStatus: v1Res.target.status,
+    compileStatus: v1Res.compileStatus,
+    validationStatus: v1Res.validationStatus,
+    executionStatus: v1Res.executionStatus,
     syntaxProfile: v1Res.resolvedProfile,
     artifacts,
     diagnostics,

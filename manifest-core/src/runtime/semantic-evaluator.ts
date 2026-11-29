@@ -1,5 +1,12 @@
 import { MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
-import { sha256Utf8Hex } from '../stdlib/sha256.ts';
+import {
+  capabilityCovers,
+  capabilityOverlaps,
+  HostExecutionContext,
+  HostProviderRegistry,
+  HostProviderUsageStats,
+  HostTypedValue,
+} from './host-providers.ts';
 import { checkedF64ToI64 } from '../stdlib/num-conv.ts';
 
 export type SemValue =
@@ -22,6 +29,9 @@ export interface SemanticEvalOptions {
   maxSteps?: number;
   maxCallDepth?: number;
   virtualFiles?: Record<string, string>;
+  networkHandler?: (url: string) => string;
+  dbHandler?: (query: string) => string;
+  fixedTimestampMs?: number;
 }
 
 export interface SemanticEvalResult {
@@ -219,21 +229,46 @@ export function evaluateMIRModule(
   const globalInitialized: boolean[] = mir.globals.map(() => false);
 
   const checkCapability = (cap: string, sym: string): void => {
-    if (cap === 'pure') return;
-    for (const d of mir.denies) {
-      if (cap === d || cap.startsWith(`${d}.`)) {
-        throw new EvalAbort(`Capability denied: '${cap}' (required by '${sym}')`);
-      }
-    }
-    const inRequires = mir.requires.some((r) => cap === r || cap.startsWith(`${r}.`));
-    if (!inRequires) {
-      throw new EvalAbort(`Capability '${cap}' not declared in module requires (for '${sym}')`);
-    }
-    const isGranted = Array.from(granted).some((g) => g === '*' || cap === g || cap.startsWith(`${g}.`));
-    if (!isGranted) {
-      throw new EvalAbort(`Host environment did not grant capability '${cap}' (for '${sym}')`);
+    const checkRes = HostProviderRegistry.getDefault().checkCapabilityAccess(cap, sym, {
+      moduleName: mir.moduleName,
+      moduleRequires: mir.requires,
+      moduleDenies: mir.denies,
+      grantedCapabilities: granted,
+    });
+    if (!checkRes.ok) {
+      throw new EvalAbort(checkRes.error);
     }
   };
+
+  const hostUsage: HostProviderUsageStats = {
+    callsByProvider: {},
+    bytesByProvider: {},
+  };
+  const hostCtx: HostExecutionContext = {
+    moduleName: mir.moduleName,
+    moduleRequires: mir.requires,
+    moduleProvides: mir.provides,
+    moduleDenies: mir.denies,
+    grantedCapabilities: granted,
+    virtualFiles: vfs,
+    stdout,
+    networkHandler: options.networkHandler,
+    dbHandler: options.dbHandler,
+    fixedTimestampMs: options.fixedTimestampMs,
+    usage: hostUsage,
+  };
+
+  for (const d of mir.denies) {
+    if (mir.requires.some((r) => capabilityOverlaps(d, r))) {
+      throw new EvalAbort(`Capability conflict: module requires capability denied by '${d}'`);
+    }
+    if (mir.provides.some((p) => capabilityOverlaps(d, p))) {
+      throw new EvalAbort(`Capability conflict: module provides capability denied by '${d}'`);
+    }
+    if (Array.from(granted).some((g) => capabilityCovers(d, g))) {
+      throw new EvalAbort(`Execution denied by module policy for capability '${d}'`);
+    }
+  }
 
   const step = (): void => {
     steps++;
@@ -504,7 +539,7 @@ export function evaluateMIRModule(
       case 'CallIntrinsic': {
         checkCapability(expr.capability, expr.symbol);
         const args = expr.args.map((a) => evalExpr(a, locals, depth));
-        return evalIntrinsic(expr.symbol, args, stdout, vfs);
+        return evalIntrinsic(expr.symbol, expr.capability, args, hostCtx);
       }
       case 'ArrayNew':
         return { kind: 'array', items: expr.elements.map((e) => evalExpr(e, locals, depth)) };
@@ -632,14 +667,24 @@ export function evaluateMIRModule(
 
 function evalIntrinsic(
   symbol: string,
+  capability: string,
   args: SemValue[],
-  stdout: string[],
-  vfs: Record<string, string>
+  hostCtx: HostExecutionContext
 ): SemValue {
   switch (symbol) {
-    case 'console.print':
-      stdout.push(args.map((arg) => formatSemValue(arg)).join(' '));
-      return V_VOID;
+    case 'std::conv::to_str':
+    case 'to_str':
+      return { kind: 'str', value: args[0] ? formatSemValue(args[0]) : '' };
+    case 'std::conv::to_f64':
+    case 'to_f64':
+      if (args[0]?.kind === 'i64') return { kind: 'f64', value: Number(args[0].value) };
+      if (args[0]?.kind === 'f64') return { kind: 'f64', value: args[0].value };
+      throw new EvalAbort(`${symbol} expects i64 or f64`);
+    case 'std::conv::to_i64':
+    case 'to_i64':
+      if (args[0]?.kind === 'i64') return { kind: 'i64', value: args[0].value };
+      if (args[0]?.kind === 'f64') return { kind: 'i64', value: checkedF64ToI64(args[0].value) };
+      throw new EvalAbort(`${symbol} expects f64 or i64`);
     case 'std::math::abs':
       if (args[0]?.kind === 'i64') {
         const v = args[0].value;
@@ -662,6 +707,12 @@ function evalIntrinsic(
     case 'std::math::sqrt':
       if (args[0]?.kind === 'f64') return { kind: 'f64', value: Math.sqrt(args[0].value) };
       return V_VOID;
+    case 'std::str::len':
+    case 'str.len':
+    case 'len':
+      if (args[0]?.kind === 'str') return { kind: 'i64', value: BigInt(Array.from(args[0].value).length) };
+      if (args[0]?.kind === 'array') return { kind: 'i64', value: BigInt(args[0].items.length) };
+      throw new EvalAbort(`${symbol} expects str or array`);
     case 'std::str::upper':
       if (args[0]?.kind === 'str') return { kind: 'str', value: args[0].value.toUpperCase() };
       return V_VOID;
@@ -676,28 +727,41 @@ function evalIntrinsic(
         return { kind: 'bool', value: args[0].value.includes(args[1].value) };
       }
       return V_VOID;
-    case 'time.now':
-      return { kind: 'i64', value: BigInt(Date.now()) };
-    case 'fs.read_text': {
-      const p = args[0]?.kind === 'str' ? args[0].value : '';
-      if (!(p in vfs)) throw new EvalAbort(`File not found: ${p}`);
-      return { kind: 'str', value: vfs[p] };
-    }
-    case 'fs.write_text': {
-      const p = args[0]?.kind === 'str' ? args[0].value : '';
-      const content = args[1] ? formatSemValue(args[1]) : '';
-      vfs[p] = content;
-      return { kind: 'bool', value: true };
-    }
-    case 'crypto.hash':
-    case 'std::crypto::sha256':
-    case 'std::crypto::hash': {
-      if (args.length !== 1 || args[0]?.kind !== 'str') {
+    default: {
+      if (
+        (symbol === 'crypto.hash' ||
+          symbol === 'std::crypto::sha256' ||
+          symbol === 'std::crypto::hash') &&
+        (args.length !== 1 || args[0]?.kind !== 'str')
+      ) {
         throw new EvalAbort(`${symbol} expects a single str argument`);
       }
-      return { kind: 'str', value: sha256Utf8Hex(args[0].value) };
+
+      const typedArgs: HostTypedValue[] = args.map((arg) => {
+        if (arg.kind === 'void') return { tag: 'void', value: '' };
+        if (arg.kind === 'i64') return { tag: 'i64', value: arg.value.toString() };
+        if (arg.kind === 'f64') return { tag: 'f64', value: String(arg.value) };
+        if (arg.kind === 'bool') return { tag: 'bool', value: arg.value ? 'true' : 'false' };
+        if (arg.kind === 'str') return { tag: 'str', value: arg.value };
+        return { tag: 'str', value: formatSemValue(arg) };
+      });
+
+      const res = HostProviderRegistry.getDefault().invoke(symbol, capability, typedArgs, hostCtx);
+      if (!res.ok) {
+        throw new EvalAbort(res.error || `Unsupported intrinsic '${symbol}'`);
+      }
+      switch (res.tag) {
+        case 'void':
+          return V_VOID;
+        case 'i64':
+          return { kind: 'i64', value: BigInt(res.value) };
+        case 'f64':
+          return { kind: 'f64', value: Number(res.value) };
+        case 'bool':
+          return { kind: 'bool', value: res.value === 'true' };
+        case 'str':
+          return { kind: 'str', value: res.value };
+      }
     }
-    default:
-      return { kind: 'str', value: '' };
   }
 }

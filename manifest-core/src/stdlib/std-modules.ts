@@ -7,10 +7,16 @@
  * - Source definitions interoperable across Beginner and Professional syntax profiles
  */
 
+import {
+  AUTHORITATIVE_HOST_PROVIDERS,
+  HostProviderDescriptor,
+} from '../runtime/host-providers.ts';
+
 export interface StdModuleDef {
   name: string;
   source: string;
   capabilities: string[];
+  providerIds?: string[];
   description: string;
 }
 
@@ -163,11 +169,11 @@ pub fn is_empty(s: str) -> bool {
 mod std.collections;
 
 pub struct StackItem {
-  pub value: i64
+  value: i64
 }
 
-pub fn stack_len(items: [i64]) -> i64 {
-  return items.len();
+pub fn stack_len(items: Array<i64>) -> i64 {
+  return len(items);
 }
 `,
   },
@@ -175,6 +181,7 @@ pub fn stack_len(items: [i64]) -> i64 {
   'std::io': {
     name: 'std::io',
     capabilities: ['console'],
+    providerIds: ['console'],
     description: 'Terminal and stream I/O operations',
     source: `
 mod std.io;
@@ -192,6 +199,7 @@ pub fn print_i64(n: i64) -> void {
   'std::fs': {
     name: 'std::fs',
     capabilities: ['fs.read', 'fs.write'],
+    providerIds: ['fs'],
     description: 'Filesystem operations (requires fs.read and fs.write capabilities)',
     source: `
 mod std.fs;
@@ -213,6 +221,7 @@ pub fn exists(path: str) -> bool {
   'std::net': {
     name: 'std::net',
     capabilities: ['net'],
+    providerIds: ['net'],
     description: 'HTTP client and network transport (requires net capability)',
     source: `
 mod std.net;
@@ -226,6 +235,7 @@ pub fn get(url: str) -> str {
   'std::time': {
     name: 'std::time',
     capabilities: ['time'],
+    providerIds: ['time'],
     description: 'Timestamps and durations (requires time capability)',
     source: `
 mod std.time;
@@ -239,6 +249,7 @@ pub fn now() -> i64 {
   'std::crypto': {
     name: 'std::crypto',
     capabilities: ['crypto'],
+    providerIds: ['crypto'],
     description: 'Hashing and cryptographic primitives (requires crypto capability)',
     source: `
 mod std.crypto;
@@ -252,6 +263,7 @@ pub fn sha256(data: str) -> str {
   'std::web': {
     name: 'std::web',
     capabilities: ['net', 'ui'],
+    providerIds: ['net'],
     description: 'Web application framework primitives: reactive state, virtual DOM, router, forms and HTTP',
     source: `
 mod std.web;
@@ -322,5 +334,9 @@ export class StdLibraryRegistry {
 
   public listModules(): StdModuleDef[] {
     return Object.values(STD_MODULES);
+  }
+
+  public listHostProviders(): readonly HostProviderDescriptor[] {
+    return AUTHORITATIVE_HOST_PROVIDERS;
   }
 }

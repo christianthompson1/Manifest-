@@ -1,3 +1,9 @@
+import { verifyMbcBytes } from '../bytecode/mbc-reader.ts';
+import {
+  HostProviderRegistry,
+  HostProviderUsageStats,
+  HostTypedValue,
+} from '../runtime/host-providers.ts';
 import {
   MVM_WASM_BASE64,
   MVM_WASM_BYTE_LENGTH,
@@ -22,6 +28,9 @@ export interface MvmExecutionOptions {
   onConsoleLog?: (line: string) => void;
   networkHandler?: (url: string) => string;
   dbHandler?: (query: string) => string;
+  fixedTimestampMs?: number;
+  maxHostCallsPerRun?: Record<string, number>;
+  maxHostBytesPerRun?: Record<string, number>;
 }
 
 export interface MvmVerificationResponse {
@@ -85,6 +94,7 @@ export interface DecodedWasmHostRequest {
   symbol: string;
   capability: string;
   args: string[];
+  typedArgs?: HostTypedValue[];
 }
 
 export interface WasmHostResponse {
@@ -334,6 +344,7 @@ export function decodeWasmHostRequest(rawText: string): DecodedWasmHostRequest {
     const symbol = decodeProtocolField(lines[1]);
     const capability = decodeProtocolField(lines[2]);
     const args: string[] = [];
+    const typedArgs: HostTypedValue[] = [];
     for (let i = 3; i < lines.length; i++) {
       const line = lines[i];
       const colonIdx = line.indexOf(':');
@@ -343,14 +354,17 @@ export function decodeWasmHostRequest(rawText: string): DecodedWasmHostRequest {
       const tag = line.slice(0, colonIdx);
       const rest = line.slice(colonIdx + 1);
       if (tag === 'str') {
-        args.push(decodeProtocolField(rest));
+        const decodedStr = decodeProtocolField(rest);
+        args.push(decodedStr);
+        typedArgs.push({ tag: 'str', value: decodedStr });
       } else if (tag === 'void' || tag === 'i64' || tag === 'f64' || tag === 'bool') {
         args.push(rest);
+        typedArgs.push({ tag, value: rest });
       } else {
         throw new Error(`Unsupported MVMHOST2 argument tag '${tag}'`);
       }
     }
-    return { protocolVersion: 2, symbol, capability, args };
+    return { protocolVersion: 2, symbol, capability, args, typedArgs };
   }
 
   // Legacy v1 compatibility for prebuilt `MVM_WASM_BASE64`
@@ -359,6 +373,7 @@ export function decodeWasmHostRequest(rawText: string): DecodedWasmHostRequest {
   }
   const symbol = lines[0];
   const capability = lines[1];
+  const typedArgs: HostTypedValue[] = [];
   const args = lines.slice(2).map((line) => {
     const idx = line.indexOf(':');
     if (idx < 0) {
@@ -366,9 +381,13 @@ export function decodeWasmHostRequest(rawText: string): DecodedWasmHostRequest {
     }
     const tag = line.slice(0, idx);
     const rest = line.slice(idx + 1);
-    return tag === 'str' ? unescapeLegacyHostArg(rest) : rest;
+    const val = tag === 'str' ? unescapeLegacyHostArg(rest) : rest;
+    const normTag: HostTypedValue['tag'] =
+      tag === 'i64' || tag === 'f64' || tag === 'bool' || tag === 'str' ? tag : 'void';
+    typedArgs.push({ tag: normTag, value: val });
+    return val;
   });
-  return { protocolVersion: 1, symbol, capability, args };
+  return { protocolVersion: 1, symbol, capability, args, typedArgs };
 }
 
 export function encodeWasmHostResponse(
@@ -395,22 +414,29 @@ const KNOWN_HOST_SYMBOLS = new Set([
   'std::io::println',
   'time.now',
   'std::time::now',
+  'std::time::now_ms',
   'fs.read_text',
   'std::fs::read_text',
   'fs.write_text',
   'std::fs::write_text',
+  'fs.exists',
+  'std::fs::exists',
   'net.get',
   'std::net::get',
   'fetch',
   'db.query',
   'std::db::query',
+  'crypto.hash',
+  'std::crypto::sha256',
+  'std::crypto::hash',
 ]);
 
 async function instantiateMvm(
   hostDispatch?: (
     symbol: string,
     capability: string,
-    args: string[]
+    args: string[],
+    typedArgs?: HostTypedValue[]
   ) => WasmHostResponse
 ): Promise<MvmWasmExports> {
   const mod = await getCompiledRustMvmModule();
@@ -445,7 +471,7 @@ async function instantiateMvm(
             };
           } else {
             res = hostDispatch
-              ? hostDispatch(decoded.symbol, decoded.capability, decoded.args)
+              ? hostDispatch(decoded.symbol, decoded.capability, decoded.args, decoded.typedArgs)
               : { ok: true, tag: 'void', value: '', payload: 'void:' };
           }
         } catch (err: any) {
@@ -591,67 +617,69 @@ export async function executeMbcInRustVm(
     };
   }
 
+  const verif = verifyMbcBytes(mbcBytes);
+  if (!verif.valid || !verif.module) {
+    const isDecodeErr = verif.phase === 'decode';
+    return {
+      ok: false,
+      phase: isDecodeErr ? 'decode' : 'verify',
+      returnType: 'void',
+      returnValue: 'void',
+      stdout: [],
+      steps: 0,
+      heapObjects: 0,
+      errorCode: isDecodeErr ? 'E_MVM_DECODE_FAILED' : 'E_MVM_VERIFY_FAILED',
+      error:
+        verif.errors.join('; ') ||
+        (isDecodeErr
+          ? 'Failed to decode .mbc container'
+          : 'Static .mbc bytecode verification failed'),
+      virtualFiles: { ...(options.virtualFiles || {}) },
+    };
+  }
+
+  const decodedMod = verif.module;
   const granted = options.grantedCapabilities ?? ['console'];
   const vfs: Record<string, string> = { ...(options.virtualFiles || {}) };
+  const hostRegistry = HostProviderRegistry.getDefault();
+  const hostUsage: HostProviderUsageStats = {
+    callsByProvider: {},
+    bytesByProvider: {},
+  };
+  const wasmStdout: string[] = [];
 
-  const exports = await instantiateMvm((symbol, _capability, args): WasmHostResponse => {
-    switch (symbol) {
-      case 'console.print':
-      case 'print':
-      case 'println':
-      case 'std::io::print':
-      case 'std::io::println': {
-        if (options.onConsoleLog) {
-          options.onConsoleLog(args.join(' '));
-        }
-        return { ok: true, tag: 'void', value: '', payload: 'void:' };
-      }
-      case 'time.now':
-      case 'std::time::now': {
-        const now = String(Date.now());
-        return { ok: true, tag: 'i64', value: now, payload: `i64:${now}` };
-      }
-      case 'fs.read_text':
-      case 'std::fs::read_text': {
-        const path = args[0] || '';
-        if (!(path in vfs)) {
-          const msg = `File '${path}' not found in workspace`;
-          return { ok: false, tag: 'err', value: msg, payload: msg };
-        }
-        return { ok: true, tag: 'str', value: vfs[path], payload: `str:${vfs[path]}` };
-      }
-      case 'fs.write_text':
-      case 'std::fs::write_text': {
-        const path = args[0] || '';
-        const content = args[1] ?? '';
-        vfs[path] = content;
-        return { ok: true, tag: 'bool', value: 'true', payload: 'bool:true' };
-      }
-      case 'net.get':
-      case 'std::net::get':
-      case 'fetch': {
-        const url = args[0] || '';
-        if (options.networkHandler) {
-          const out = String(options.networkHandler(url));
-          return { ok: true, tag: 'str', value: out, payload: `str:${out}` };
-        }
-        const msg = `Synchronous network access to '${url}' blocked by sandbox policy unless an explicit host network adapter is configured`;
-        return { ok: false, tag: 'err', value: msg, payload: msg };
-      }
-      case 'db.query':
-      case 'std::db::query': {
-        const q = args[0] || '';
-        if (options.dbHandler) {
-          const out = String(options.dbHandler(q));
-          return { ok: true, tag: 'str', value: out, payload: `str:${out}` };
-        }
-        return { ok: true, tag: 'str', value: '[]', payload: 'str:[]' };
-      }
-      default: {
-        const msg = `Unsupported host symbol '${symbol}'`;
-        return { ok: false, tag: 'err', value: msg, payload: msg };
-      }
+  const exports = await instantiateMvm((symbol, capability, args, typedArgs): WasmHostResponse => {
+    const hostArgs: HostTypedValue[] =
+      typedArgs && typedArgs.length === args.length
+        ? typedArgs
+        : args.map((val) => ({ tag: 'str', value: val }));
+    const res = hostRegistry.invoke(symbol, capability, hostArgs, {
+      moduleName: decodedMod.moduleName,
+      moduleRequires: decodedMod.requires,
+      moduleProvides: decodedMod.provides,
+      moduleDenies: decodedMod.denies,
+      grantedCapabilities: granted,
+      virtualFiles: vfs,
+      stdout: wasmStdout,
+      onConsoleLog: options.onConsoleLog,
+      networkHandler: options.networkHandler,
+      dbHandler: options.dbHandler,
+      fixedTimestampMs: options.fixedTimestampMs,
+      usage: hostUsage,
+      maxCallsOverride: options.maxHostCallsPerRun,
+      maxBytesOverride: options.maxHostBytesPerRun,
+    });
+    if (!res.ok) {
+      const msg = res.error || 'Host call failed';
+      return { ok: false, tag: 'err', value: msg, payload: msg };
     }
+    const payload = res.tag === 'void' ? 'void:' : `${res.tag}:${res.value}`;
+    return {
+      ok: true,
+      tag: res.tag,
+      value: res.value,
+      payload,
+    };
   });
 
   const cfgLines: string[] = [];

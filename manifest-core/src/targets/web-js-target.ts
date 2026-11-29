@@ -1,8 +1,14 @@
 import { MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
+import { capabilityCovers, capabilityOverlaps } from '../runtime/host-providers.ts';
+import type { SemanticDiagnostic } from '../semantics/types.ts';
+import { SourceMapGenerator } from '../sourcemap/sourcemap.ts';
 
 export interface WebJsBuildResult {
+  success: boolean;
   jsCode: string;
   htmlPreview: string;
+  sourceMapJson: string;
+  diagnostics: SemanticDiagnostic[];
   enforcedCapabilities: {
     allowed: string[];
     denied: string[];
@@ -10,25 +16,253 @@ export interface WebJsBuildResult {
   };
 }
 
+const SUPPORTED_WEBJS_INTRINSICS = new Set<string>([
+  'console.print',
+  'std::conv::to_str',
+  'std::conv::to_f64',
+  'std::conv::to_i64',
+  'std::math::abs',
+  'std::math::abs_f64',
+  'std::math::min',
+  'std::math::max',
+  'std::math::sqrt',
+  'std::str::len',
+  'std::str::upper',
+  'std::str::lower',
+  'std::str::trim',
+  'std::str::contains',
+  'time.now',
+  'fs.read_text',
+  'fs.write_text',
+  'fs.exists',
+  'net.get',
+  'web.create_element',
+  'crypto.hash',
+  'std::crypto::sha256',
+  'std::crypto::hash',
+]);
+
+function assertNever(x: never, label: string): never {
+  throw new Error(`Unhandled ${label}: ${JSON.stringify(x)}`);
+}
+
+function validateWebJsExpr(expr: MIRExpr, mir: MIRModule, diagnostics: SemanticDiagnostic[]): void {
+  switch (expr.kind) {
+    case 'ConstInt':
+    case 'ConstFloat':
+    case 'ConstBool':
+    case 'ConstStr':
+    case 'ConstVoid':
+    case 'LoadLocal':
+    case 'LoadGlobal':
+      return;
+    case 'Unary':
+    case 'Cast':
+    case 'ArrayLen':
+    case 'FieldGet':
+    case 'TryPropagate':
+      if ('operand' in expr) validateWebJsExpr(expr.operand, mir, diagnostics);
+      else if ('target' in expr) validateWebJsExpr(expr.target, mir, diagnostics);
+      else if ('object' in expr) validateWebJsExpr(expr.object, mir, diagnostics);
+      return;
+    case 'Binary':
+      validateWebJsExpr(expr.left, mir, diagnostics);
+      validateWebJsExpr(expr.right, mir, diagnostics);
+      return;
+    case 'CallFunction':
+      for (const a of expr.args) validateWebJsExpr(a, mir, diagnostics);
+      return;
+    case 'CallIntrinsic': {
+      const cap = expr.capability;
+      if (cap && cap !== 'pure' && cap !== 'none') {
+        if (mir.denies.some((d) => capabilityCovers(d, cap))) {
+          diagnostics.push({
+            code: 'E_WEBJS_CAPABILITY_DENIED',
+            severity: 'error',
+            message: `Capability '${cap}' required by '${expr.symbol}' is explicitly denied by module '${mir.moduleName}'.`,
+            line: expr.span.line,
+            column: expr.span.column,
+          });
+        } else {
+          const implicitConsoleAllowed = cap === 'console' && mir.requires.length === 0;
+          const explicitlyRequired = mir.requires.some((r) => capabilityCovers(r, cap));
+          if (!implicitConsoleAllowed && !explicitlyRequired) {
+            diagnostics.push({
+              code: 'E_WEBJS_CAPABILITY_REQUIRED',
+              severity: 'error',
+              message: `Capability '${cap}' required by '${expr.symbol}' is not declared in module requires.`,
+              line: expr.span.line,
+              column: expr.span.column,
+              hint: `Declare 'requires [${cap}];' (provides does not grant capabilities).`,
+            });
+          }
+        }
+      }
+      if (!SUPPORTED_WEBJS_INTRINSICS.has(expr.symbol)) {
+        diagnostics.push({
+          code: 'E_WEBJS_UNSUPPORTED_INTRINSIC',
+          severity: 'error',
+          message: `Intrinsic '${expr.symbol}' is not supported by the Web/JS backend.`,
+          line: expr.span.line,
+          column: expr.span.column,
+          hint: 'Use a supported stdlib call or target Manifest VM (.mbc).',
+        });
+      }
+      for (const a of expr.args) validateWebJsExpr(a, mir, diagnostics);
+      return;
+    }
+    case 'ArrayNew':
+      for (const e of expr.elements) validateWebJsExpr(e, mir, diagnostics);
+      return;
+    case 'ArrayGet':
+      validateWebJsExpr(expr.array, mir, diagnostics);
+      validateWebJsExpr(expr.index, mir, diagnostics);
+      return;
+    case 'ArrayPush':
+      validateWebJsExpr(expr.array, mir, diagnostics);
+      validateWebJsExpr(expr.value, mir, diagnostics);
+      return;
+    case 'MapNew':
+      for (const ent of expr.entries) {
+        validateWebJsExpr(ent.key, mir, diagnostics);
+        validateWebJsExpr(ent.value, mir, diagnostics);
+      }
+      return;
+    case 'MapGet':
+    case 'MapHas':
+      validateWebJsExpr(expr.map, mir, diagnostics);
+      validateWebJsExpr(expr.key, mir, diagnostics);
+      return;
+    case 'MapSet':
+      validateWebJsExpr(expr.map, mir, diagnostics);
+      validateWebJsExpr(expr.key, mir, diagnostics);
+      validateWebJsExpr(expr.value, mir, diagnostics);
+      return;
+    case 'StructNew':
+      for (const f of expr.fields) validateWebJsExpr(f, mir, diagnostics);
+      return;
+    case 'EnumNew':
+      for (const a of expr.args) validateWebJsExpr(a, mir, diagnostics);
+      return;
+    default:
+      assertNever(expr, 'MIRExpr');
+  }
+}
+
+function validateWebJsStmt(stmt: MIRStmt, mir: MIRModule, diagnostics: SemanticDiagnostic[]): void {
+  switch (stmt.kind) {
+    case 'StoreLocal':
+    case 'StoreGlobal':
+      validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'ArraySet':
+      validateWebJsExpr(stmt.array, mir, diagnostics);
+      validateWebJsExpr(stmt.index, mir, diagnostics);
+      validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'MapSetStmt':
+      validateWebJsExpr(stmt.map, mir, diagnostics);
+      validateWebJsExpr(stmt.key, mir, diagnostics);
+      validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'FieldSet':
+      validateWebJsExpr(stmt.object, mir, diagnostics);
+      validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'ExprStmt':
+      validateWebJsExpr(stmt.expr, mir, diagnostics);
+      return;
+    case 'If':
+      validateWebJsExpr(stmt.condition, mir, diagnostics);
+      for (const s of stmt.thenBranch) validateWebJsStmt(s, mir, diagnostics);
+      for (const s of stmt.elseBranch) validateWebJsStmt(s, mir, diagnostics);
+      return;
+    case 'While':
+      validateWebJsExpr(stmt.condition, mir, diagnostics);
+      for (const s of stmt.body) validateWebJsStmt(s, mir, diagnostics);
+      return;
+    case 'Break':
+    case 'Continue':
+      return;
+    case 'Return':
+      if (stmt.value) validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'Match':
+      validateWebJsExpr(stmt.subject, mir, diagnostics);
+      for (const arm of stmt.arms) {
+        for (const s of arm.body) validateWebJsStmt(s, mir, diagnostics);
+      }
+      return;
+    default:
+      assertNever(stmt, 'MIRStmt');
+  }
+}
+
 /**
  * Compiles general-purpose Typed Manifest IR (`MIRModule`) into a capability-restricted
- * ES JavaScript module + sandboxed HTML execution runner.
- *
- * Enforces checked 64-bit integer (`BigInt`) bounds and capability-gated host APIs
- * (for example, blocking `fetch` / `XMLHttpRequest` / `WebSocket` when `net` is denied
- * or omitted from `requires`).
+ * ES JavaScript module + SourceMap v3 + sandboxed HTML execution runner.
  */
 export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
-  const networkAllowed =
-    mir.requires.some((r) => r === 'net' || r.startsWith('net.')) &&
-    !mir.denies.some((d) => d === 'net' || d.startsWith('net.'));
+  const diagnostics: SemanticDiagnostic[] = [];
+  for (const r of mir.requires) {
+    for (const d of mir.denies) {
+      if (capabilityOverlaps(r, d)) {
+        diagnostics.push({
+          code: 'E_WEBJS_CAPABILITY_CONFLICT',
+          severity: 'error',
+          message: `Capability '${r}' required by module '${mir.moduleName}' conflicts with denies '${d}'.`,
+          line: 1,
+          column: 1,
+        });
+      }
+    }
+  }
+  for (const p of mir.provides) {
+    for (const d of mir.denies) {
+      if (capabilityOverlaps(p, d)) {
+        diagnostics.push({
+          code: 'E_WEBJS_CAPABILITY_CONFLICT',
+          severity: 'error',
+          message: `Capability '${p}' provided by module '${mir.moduleName}' conflicts with denies '${d}'.`,
+          line: 1,
+          column: 1,
+        });
+      }
+    }
+  }
+  for (const g of mir.globals) validateWebJsExpr(g.init, mir, diagnostics);
+  for (const fn of mir.functions) {
+    for (const s of fn.body) validateWebJsStmt(s, mir, diagnostics);
+  }
 
+  const networkAllowed =
+    mir.requires.some((r) => capabilityOverlaps(r, 'net')) &&
+    !mir.denies.some((d) => capabilityOverlaps(d, 'net'));
+
+  const sourceMapGen = new SourceMapGenerator('dist/app.js');
   const lines: string[] = [];
+
+  if (diagnostics.some((d) => d.severity === 'error')) {
+    return {
+      success: false,
+      jsCode: '',
+      htmlPreview: '',
+      sourceMapJson: JSON.stringify(sourceMapGen.toJSON(), null, 2),
+      diagnostics,
+      enforcedCapabilities: {
+        allowed: mir.requires,
+        denied: mir.denies,
+        networkBlocked: !networkAllowed,
+      },
+    };
+  }
+
   lines.push(`// Generated by Manifest v1.0 Web/JS Compiler`);
-  lines.push(`// Module: ${mir.moduleName} | Requires: [${mir.requires.join(', ')}] | Denies: [${mir.denies.join(', ')}]`);
+  lines.push(`// Module: ${mir.moduleName} | Requires: [${mir.requires.join(', ')}] | Provides (metadata): [${mir.provides.join(', ')}] | Denies: [${mir.denies.join(', ')}]`);
   lines.push(`const __M_I64_MIN = -9223372036854775808n;`);
   lines.push(`const __M_I64_MAX = 9223372036854775807n;`);
   lines.push(`const __M_REQUIRES = new Set(${JSON.stringify(mir.requires)});`);
+  lines.push(`const __M_PROVIDES = Object.freeze(${JSON.stringify(mir.provides)});`);
   lines.push(`const __M_DENIES = new Set(${JSON.stringify(mir.denies)});`);
   lines.push(`const __m_vfs = new Map();`);
   lines.push(`const __m_stdout = [];`);
@@ -43,15 +277,23 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
   }
 
   lines.push(`function __m_require_cap(cap, op) {`);
-  lines.push(`  if (cap === 'pure') return;`);
+  lines.push(`  if (cap === 'pure' || cap === 'none') return;`);
   lines.push(`  for (const d of __M_DENIES) {`);
   lines.push(`    if (cap === d || cap.startsWith(d + '.')) throw new Error("CapabilityDenied: '" + cap + "' is explicitly denied (" + op + ")");`);
   lines.push(`  }`);
+  lines.push(`  if (cap === 'console' && __M_REQUIRES.size === 0) return;`);
   lines.push(`  let ok = false;`);
   lines.push(`  for (const r of __M_REQUIRES) {`);
   lines.push(`    if (cap === r || cap.startsWith(r + '.')) { ok = true; break; }`);
   lines.push(`  }`);
   lines.push(`  if (!ok) throw new Error("CapabilityDenied: '" + cap + "' is not declared in module requires (" + op + ")");`);
+  lines.push(`}`);
+  lines.push(`function __m_validate_vfs_path(p) {`);
+  lines.push(`  const s = String(p);`);
+  lines.push(`  if (!s || s.indexOf('\\0') !== -1 || s.startsWith('/') || s.startsWith('\\\\') || /^[A-Za-z]:/.test(s) || s.split(/[\\\\/]+/).includes('..')) {`);
+  lines.push(`    throw new Error("SecurityError: path traversal or absolute path blocked: " + s);`);
+  lines.push(`  }`);
+  lines.push(`  return s;`);
   lines.push(`}`);
   lines.push(``);
   lines.push(`function __m_i64(v, op) {`);
@@ -75,6 +317,27 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
   lines.push(`  const t = Math.trunc(n);`);
   lines.push(`  if (t < -9223372036854775808.0 || t >= 9223372036854775808.0) throw new Error("NumericConversionTrap: f64 (" + n + ") out of i64 range");`);
   lines.push(`  return t === 0 ? 0n : BigInt(t);`);
+  lines.push(`}`);
+  lines.push(`function __m_arr_get(arr, idx) {`);
+  lines.push(`  if (!Array.isArray(arr)) throw new TypeError("ArrayGet expected an Array");`);
+  lines.push(`  const i = typeof idx === 'bigint' ? Number(idx) : idx;`);
+  lines.push(`  if (!Number.isInteger(i) || i < 0 || i >= arr.length) {`);
+  lines.push(`    throw new RangeError("ArrayOutOfBounds: index " + String(idx) + " out of range 0.." + arr.length);`);
+  lines.push(`  }`);
+  lines.push(`  return arr[i];`);
+  lines.push(`}`);
+  lines.push(`function __m_arr_set(arr, idx, val) {`);
+  lines.push(`  if (!Array.isArray(arr)) throw new TypeError("ArraySet expected an Array");`);
+  lines.push(`  const i = typeof idx === 'bigint' ? Number(idx) : idx;`);
+  lines.push(`  if (!Number.isInteger(i) || i < 0 || i >= arr.length) {`);
+  lines.push(`    throw new RangeError("ArrayOutOfBounds: index " + String(idx) + " out of range 0.." + arr.length);`);
+  lines.push(`  }`);
+  lines.push(`  arr[i] = val;`);
+  lines.push(`}`);
+  lines.push(`function __m_map_get(map, key) {`);
+  lines.push(`  const k = __m_fmt(key);`);
+  lines.push(`  if (!map.has(k)) throw new Error("KeyNotFound: key '" + k + "' not found in Map");`);
+  lines.push(`  return map.get(k);`);
   lines.push(`}`);
   lines.push(`function __m_eq(a, b) {`);
   lines.push(`  const stack = [[a, b]];`);
@@ -177,29 +440,37 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
   lines.push(`      console.log(line);`);
   lines.push(`      return undefined;`);
   lines.push(`    }`);
+  lines.push(`    case 'std::conv::to_str': return __m_fmt(args[0]);`);
+  lines.push(`    case 'std::conv::to_f64': return Number(args[0]);`);
+  lines.push(`    case 'std::conv::to_i64': return __m_f64_to_i64(args[0]);`);
   lines.push(`    case 'std::math::abs': return __m_i64(args[0] < 0n ? -args[0] : args[0], 'abs');`);
   lines.push(`    case 'std::math::abs_f64': return Math.abs(args[0]);`);
   lines.push(`    case 'std::math::min': return args[0] < args[1] ? args[0] : args[1];`);
   lines.push(`    case 'std::math::max': return args[0] > args[1] ? args[0] : args[1];`);
   lines.push(`    case 'std::math::sqrt': return Math.sqrt(args[0]);`);
+  lines.push(`    case 'std::str::len': return BigInt(Array.from(String(args[0])).length);`);
   lines.push(`    case 'std::str::upper': return String(args[0]).toUpperCase();`);
   lines.push(`    case 'std::str::lower': return String(args[0]).toLowerCase();`);
   lines.push(`    case 'std::str::trim': return String(args[0]).trim();`);
   lines.push(`    case 'std::str::contains': return String(args[0]).includes(String(args[1]));`);
   lines.push(`    case 'time.now': return BigInt(Date.now());`);
   lines.push(`    case 'fs.read_text': {`);
-  lines.push(`      if (!__m_vfs.has(args[0])) throw new Error("File not found in virtual workspace: " + args[0]);`);
-  lines.push(`      return __m_vfs.get(args[0]);`);
+  lines.push(`      const p = __m_validate_vfs_path(args[0]);`);
+  lines.push(`      if (!__m_vfs.has(p)) throw new Error("File not found in virtual workspace: " + p);`);
+  lines.push(`      return __m_vfs.get(p);`);
   lines.push(`    }`);
-  lines.push(`    case 'fs.write_text': { __m_vfs.set(args[0], __m_fmt(args[1])); return true; }`);
-  lines.push(`    case 'net.get': return JSON.stringify({ url: args[0], status: 200, data: 'ok' });`);
-  lines.push(`    case 'web.create_element': return '<' + args[0] + '>' + args[1] + '</' + args[0] + '>';`);
+  lines.push(`    case 'fs.write_text': { __m_vfs.set(__m_validate_vfs_path(args[0]), __m_fmt(args[1])); return true; }`);
+  lines.push(`    case 'fs.exists': return __m_vfs.has(__m_validate_vfs_path(args[0]));`);
+  lines.push(`    case 'net.get':`);
+  lines.push(`      throw new Error("UnsupportedRuntimeOperation: synchronous net.get is not available in Web-JS without an async host adapter (requested URL: " + String(args[0]) + ")");`);
+  lines.push(`    case 'web.create_element': return '<' + escapeHtmlStr(args[0]) + '>' + escapeHtmlStr(args[1]) + '</' + escapeHtmlStr(args[0]) + '>';`);
   lines.push(`    case 'crypto.hash':`);
   lines.push(`    case 'std::crypto::sha256':`);
   lines.push(`    case 'std::crypto::hash': return __m_sha256(args[0]);`);
-  lines.push(`    default: return '';`);
+  lines.push(`    default: throw new Error("UnsupportedIntrinsic: '" + sym + "' is not supported by the Web/JS runtime");`);
   lines.push(`  }`);
   lines.push(`}`);
+  lines.push(`function escapeHtmlStr(v) { return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }`);
   lines.push(``);
 
   lines.push(`const __M_UNINIT = Symbol('uninitialized_global');`);
@@ -214,13 +485,14 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
   }
 
   for (const fn of mir.functions) {
-    lines.push(emitJsFunction(fn));
+    emitJsFunction(fn, lines, sourceMapGen);
   }
 
   const entryCall = mir.entryFunction ? `__fn_${sanitizeIdent(mir.entryFunction)}()` : 'undefined';
-  const initCall = mir.functions.some((f) => f.name === '__init__') && mir.entryFunction !== '__init__'
-    ? `__fn___init__();\n  `
-    : '';
+  const initCall =
+    mir.functions.some((f) => f.name === '__init__') && mir.entryFunction !== '__init__'
+      ? `__fn___init__();\n  `
+      : '';
 
   lines.push(`export function __runManifestModule() {`);
   lines.push(`  __m_stdout.length = 0;`);
@@ -232,7 +504,9 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
   lines.push(`}`);
 
   const jsCode = lines.join('\n');
-  const escapedCode = jsCode.replace(/^export function __runManifestModule/m, 'function __runManifestModule').replace(/<\/script>/gi, '<\\/script>');
+  const escapedCode = jsCode
+    .replace(/^export function __runManifestModule/m, 'function __runManifestModule')
+    .replace(/<\/script>/gi, '<\\/script>');
 
   const htmlPreview = `<!DOCTYPE html>
 <html lang="en">
@@ -281,8 +555,11 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
 </html>`;
 
   return {
+    success: true,
     jsCode,
     htmlPreview,
+    sourceMapJson: JSON.stringify(sourceMapGen.toJSON(), null, 2),
+    diagnostics,
     enforcedCapabilities: {
       allowed: mir.requires,
       denied: mir.denies,
@@ -299,21 +576,32 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function emitJsFunction(fn: MIRFunction): string {
+function emitJsFunction(fn: MIRFunction, out: string[], sourceMap: SourceMapGenerator): void {
   const params = fn.params.map((p) => `__l_${p.slot}`).join(', ');
-  const out: string[] = [];
+  sourceMap.addMapping({
+    generatedLine: out.length + 1,
+    generatedColumn: 0,
+    sourceLine: fn.span.line,
+    sourceColumn: fn.span.column,
+    name: fn.name,
+  });
   out.push(`function __fn_${sanitizeIdent(fn.name)}(${params}) {`);
   for (let i = fn.params.length; i < fn.locals.length; i++) {
     out.push(`  let __l_${i} = undefined;`);
   }
   for (const s of fn.body) {
-    emitJsStmt(s, '  ', out);
+    emitJsStmt(s, '  ', out, sourceMap);
   }
   out.push(`}`);
-  return out.join('\n');
 }
 
-function emitJsStmt(stmt: MIRStmt, indent: string, out: string[]): void {
+function emitJsStmt(stmt: MIRStmt, indent: string, out: string[], sourceMap: SourceMapGenerator): void {
+  sourceMap.addMapping({
+    generatedLine: out.length + 1,
+    generatedColumn: indent.length,
+    sourceLine: stmt.span.line,
+    sourceColumn: stmt.span.column,
+  });
   switch (stmt.kind) {
     case 'StoreLocal':
       out.push(`${indent}__l_${stmt.slot} = ${emitJsExpr(stmt.value)};`);
@@ -322,7 +610,7 @@ function emitJsStmt(stmt: MIRStmt, indent: string, out: string[]): void {
       out.push(`${indent}__g_${stmt.slot} = ${emitJsExpr(stmt.value)};`);
       break;
     case 'ArraySet':
-      out.push(`${indent}${emitJsExpr(stmt.array)}[Number(${emitJsExpr(stmt.index)})] = ${emitJsExpr(stmt.value)};`);
+      out.push(`${indent}__m_arr_set(${emitJsExpr(stmt.array)}, ${emitJsExpr(stmt.index)}, ${emitJsExpr(stmt.value)});`);
       break;
     case 'MapSetStmt':
       out.push(`${indent}${emitJsExpr(stmt.map)}.set(__m_fmt(${emitJsExpr(stmt.key)}), ${emitJsExpr(stmt.value)});`);
@@ -335,16 +623,16 @@ function emitJsStmt(stmt: MIRStmt, indent: string, out: string[]): void {
       break;
     case 'If':
       out.push(`${indent}if (${emitJsExpr(stmt.condition)}) {`);
-      for (const s of stmt.thenBranch) emitJsStmt(s, indent + '  ', out);
+      for (const s of stmt.thenBranch) emitJsStmt(s, indent + '  ', out, sourceMap);
       if (stmt.elseBranch.length > 0) {
         out.push(`${indent}} else {`);
-        for (const s of stmt.elseBranch) emitJsStmt(s, indent + '  ', out);
+        for (const s of stmt.elseBranch) emitJsStmt(s, indent + '  ', out, sourceMap);
       }
       out.push(`${indent}}`);
       break;
     case 'While':
       out.push(`${indent}while (${emitJsExpr(stmt.condition)}) {`);
-      for (const s of stmt.body) emitJsStmt(s, indent + '  ', out);
+      for (const s of stmt.body) emitJsStmt(s, indent + '  ', out, sourceMap);
       out.push(`${indent}}`);
       break;
     case 'Break':
@@ -374,11 +662,13 @@ function emitJsStmt(stmt: MIRStmt, indent: string, out: string[]): void {
             out.push(`${indent}  __l_${b.slot} = __l_${stmt.tempSlot}.payload[${bIdx}];`);
           });
         }
-        for (const s of arm.body) emitJsStmt(s, indent + '  ', out);
+        for (const s of arm.body) emitJsStmt(s, indent + '  ', out, sourceMap);
         out.push(`${indent}}`);
       });
       break;
     }
+    default:
+      assertNever(stmt, 'MIRStmt');
   }
 }
 
@@ -435,7 +725,7 @@ function emitJsExpr(expr: MIRExpr): string {
     case 'ArrayNew':
       return `[${expr.elements.map(emitJsExpr).join(', ')}]`;
     case 'ArrayGet':
-      return `${emitJsExpr(expr.array)}[Number(${emitJsExpr(expr.index)})]`;
+      return `__m_arr_get(${emitJsExpr(expr.array)}, ${emitJsExpr(expr.index)})`;
     case 'ArrayLen':
       return `BigInt(Array.isArray(${emitJsExpr(expr.target)}) ? ${emitJsExpr(expr.target)}.length : Array.from(String(${emitJsExpr(expr.target)})).length)`;
     case 'ArrayPush':
@@ -443,7 +733,7 @@ function emitJsExpr(expr: MIRExpr): string {
     case 'MapNew':
       return `new Map([${expr.entries.map((e) => `[__m_fmt(${emitJsExpr(e.key)}), ${emitJsExpr(e.value)}]`).join(', ')}])`;
     case 'MapGet':
-      return `${emitJsExpr(expr.map)}.get(__m_fmt(${emitJsExpr(expr.key)}))`;
+      return `__m_map_get(${emitJsExpr(expr.map)}, ${emitJsExpr(expr.key)})`;
     case 'MapSet':
       return ` void (${emitJsExpr(expr.map)}.set(__m_fmt(${emitJsExpr(expr.key)}), ${emitJsExpr(expr.value)}))`;
     case 'MapHas':
@@ -456,5 +746,7 @@ function emitJsExpr(expr: MIRExpr): string {
       return `({ __enum: ${JSON.stringify(expr.enumName)}, variant: ${JSON.stringify(expr.variantName)}, tag: ${expr.variantTag}, payload: [${expr.args.map(emitJsExpr).join(', ')}] })`;
     case 'TryPropagate':
       return `((__r) => { if (__r && __r.tag === 1) throw new Error(__m_fmt(__r)); return __r ? __r.payload[0] : __r; })(${emitJsExpr(expr.operand)})`;
+    default:
+      assertNever(expr, 'MIRExpr');
   }
 }

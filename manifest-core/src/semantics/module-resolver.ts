@@ -14,6 +14,7 @@ import {
 import { parseSemanticModule } from '../core/parse-unified.ts';
 import { SyntaxProfile } from '../core/profile.ts';
 import { StdLibraryRegistry } from '../stdlib/std-modules.ts';
+import { auditLinkedModuleGraphCapabilities } from './capability-analyzer.ts';
 import { SemanticDiagnostic } from './types.ts';
 
 export interface WorkspaceFiles {
@@ -730,8 +731,39 @@ export function resolveModuleGraph(
     initOnce: true,
   });
 
+  // Cross-module capability & denies audit across every module in the graph
+  const capDiags = auditLinkedModuleGraphCapabilities(ordered);
+  diagnostics.push(...capDiags);
+
+  // Aggregate unique `denies` and non-escalating `provides` provenance from dependency modules
+  const seenDenies = new Set(entryMod.capabilities.denies.map((d) => d.name));
+  const mergedDenies = [...entryMod.capabilities.denies];
+  const seenProvides = new Set(entryMod.capabilities.provides.map((p) => p.name));
+  const mergedProvides = [...entryMod.capabilities.provides];
+
+  for (const dep of ordered) {
+    if (dep === entryMod) continue;
+    for (const d of dep.capabilities.denies) {
+      if (!seenDenies.has(d.name)) {
+        seenDenies.add(d.name);
+        mergedDenies.push(d);
+      }
+    }
+    for (const p of dep.capabilities.provides) {
+      if (!seenProvides.has(p.name)) {
+        seenProvides.add(p.name);
+        mergedProvides.push(p);
+      }
+    }
+  }
+
   const mergedModule: SemanticModule = {
     ...entryMod,
+    capabilities: {
+      requires: [...entryMod.capabilities.requires],
+      provides: mergedProvides,
+      denies: mergedDenies,
+    },
     structs: mergedStructs,
     enums: mergedEnums,
     constants: mergedConstants,

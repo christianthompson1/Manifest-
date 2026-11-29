@@ -145,6 +145,10 @@ pub fn capability_covers(declared_or_denied: &str, actual_effect: &str) -> bool 
     actual_effect.starts_with(&format!("{declared_or_denied}."))
 }
 
+pub fn capability_overlaps(a: &str, b: &str) -> bool {
+    capability_covers(a, b) || capability_covers(b, a)
+}
+
 #[derive(Clone)]
 struct EffectOrigin {
     span: SourceSpan,
@@ -172,10 +176,10 @@ pub fn analyze_capabilities_and_effects(module: &SemanticModule) -> CapabilityAu
         .map(|d| d.name.clone())
         .collect();
 
-    // 1. Check `requires` vs `denies` contradictions
+    // 1a. Check `requires` vs `denies` contradictions (bidirectional overlap)
     for req in &module.capabilities.requires {
         for den in &module.capabilities.denies {
-            if capability_covers(&den.name, &req.name) {
+            if capability_overlaps(&den.name, &req.name) {
                 diagnostics.push(Diagnostic::error(
                     "E_CAPABILITY_CONTRADICTION",
                     format!(
@@ -183,6 +187,22 @@ pub fn analyze_capabilities_and_effects(module: &SemanticModule) -> CapabilityAu
                         req.name, den.name
                     ),
                     &req.span,
+                ));
+            }
+        }
+    }
+
+    // 1b. Check `provides` vs `denies` contradictions (`provides` never bypasses `denies`)
+    for prov in &module.capabilities.provides {
+        for den in &module.capabilities.denies {
+            if capability_overlaps(&den.name, &prov.name) {
+                diagnostics.push(Diagnostic::error(
+                    "E_CAPABILITY_CONTRADICTION",
+                    format!(
+                        "Capability '{}' cannot be both provided and denied ('{}')",
+                        prov.name, den.name
+                    ),
+                    &prov.span,
                 ));
             }
         }
@@ -378,6 +398,55 @@ pub fn analyze_capabilities_and_effects(module: &SemanticModule) -> CapabilityAu
         valid,
         diagnostics,
     }
+}
+
+pub fn audit_module_graph_capabilities(modules: &[SemanticModule]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for m in modules {
+        if m.module_name.starts_with("std.") {
+            continue;
+        }
+        let rep = analyze_capabilities_and_effects(m);
+        diagnostics.extend(rep.diagnostics);
+    }
+    if modules.len() > 1 {
+        for (i, req_mod) in modules.iter().enumerate() {
+            for (j, den_mod) in modules.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                for req in &req_mod.capabilities.requires {
+                    for den in &den_mod.capabilities.denies {
+                        if capability_overlaps(&den.name, &req.name) {
+                            diagnostics.push(Diagnostic::error(
+                                "E_CAPABILITY_CONTRADICTION",
+                                format!(
+                                    "Cross-module capability conflict: module '{}' requires '{}', but module '{}' explicitly denies '{}'",
+                                    req_mod.module_name, req.name, den_mod.module_name, den.name
+                                ),
+                                &req.span,
+                            ));
+                        }
+                    }
+                }
+                for prov in &req_mod.capabilities.provides {
+                    for den in &den_mod.capabilities.denies {
+                        if capability_overlaps(&den.name, &prov.name) {
+                            diagnostics.push(Diagnostic::error(
+                                "E_CAPABILITY_CONTRADICTION",
+                                format!(
+                                    "Cross-module capability conflict: module '{}' provides '{}', but module '{}' explicitly denies '{}'",
+                                    req_mod.module_name, prov.name, den_mod.module_name, den.name
+                                ),
+                                &prov.span,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    diagnostics
 }
 
 fn collect_stmts_effects(

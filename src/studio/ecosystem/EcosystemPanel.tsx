@@ -209,12 +209,36 @@ const ECOSYSTEM_CATALOG: EcosystemItem[] = [
     name: 'Solidity / EVM Target',
     domain: 'solana',
     type: 'toolchain',
-    status: 'planned',
-    description: 'Planned compilation target lowering Manifest smart-contract modules to EVM bytecode and Solidity artifacts.',
-    version: '0.1.0-planned',
+    status: 'partially-implemented',
+    description: 'Lowers Manifest integer, bool, string, struct, array, storage, and capability-checked modules to Solidity ^0.8.20 with solc compilation and @ethereumjs/evm execution.',
+    version: '1.0.0',
     targets: ['evm-solidity'],
-    manifestImport: 'manifest build --target evm-solidity',
-    details: 'Registered in target registry; compiler raises E_TARGET_PLANNED.',
+    manifestImport: 'manifest build <file> --target evm-solidity',
+    details: 'Subset target: floats (f64) and host FS/Net intrinsics fail cleanly with E_EVM_UNSUPPORTED_* diagnostics.',
+  },
+  {
+    id: 'move',
+    name: 'Move Target (Aptos Dialect)',
+    domain: 'solana',
+    type: 'toolchain',
+    status: 'partially-implemented',
+    description: 'Emits unsigned u64 Aptos Move modules (sources/*.move + Move.toml) and validates host aptos/move CLI availability.',
+    version: '1.0.0',
+    targets: ['move'],
+    manifestImport: 'manifest build <file> --target move',
+    details: 'Source-only without host Move CLI: rejects negative integer literals, floats, maps, and host syscalls cleanly.',
+  },
+  {
+    id: 'ton-tact',
+    name: 'TON Tact Target',
+    domain: 'solana',
+    type: 'toolchain',
+    status: 'partially-implemented',
+    description: 'Lowers compatible Manifest modules to Tact contracts, compiles BoC + FunC + ABI via @tact-lang/compiler, and executes on @ton/sandbox TVM.',
+    version: '1.0.0',
+    targets: ['ton-tact'],
+    manifestImport: 'manifest build <file> --target ton-tact',
+    details: 'Subset target: supports checked 64-bit integer math, globals, structs, loops; rejects floats, break/continue, arrays, and host syscalls.',
   },
 
   // Systems & Native
@@ -496,7 +520,7 @@ export const EcosystemPanel: React.FC<EcosystemPanelProps> = ({
                     <span className="text-[10px] text-[#6e7681]">
                       Outputs: {target.artifactExtensions.join(', ')}
                     </span>
-                    {onSelectTarget && target.canRunInStudio && (
+                    {onSelectTarget && (target.canRunInStudio || target.canBuildInStudio) && (
                       <button
                         onClick={() => onSelectTarget(target.id)}
                         className="px-2.5 py-1 bg-[#094771] hover:bg-[#0e639c] text-white rounded text-[11px] font-medium cursor-pointer"

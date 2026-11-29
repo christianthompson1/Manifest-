@@ -1,17 +1,68 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::bytecode::{ExportKind, FunctionDescriptor, MbcModule};
-use crate::capabilities::capability_covers;
+use crate::capabilities::{capability_covers, capability_overlaps};
 use crate::errors::MvmError;
 use crate::instruction::Instruction;
 
+fn validate_import_contract(symbol: &str, capability: &str, arity: u16, has_return: bool) -> Result<(), String> {
+    let expected: Option<(&str, u16, u16, bool)> = match symbol {
+        "console.print" | "print" | "println" | "std::io::print" | "std::io::println" => {
+            Some(("console", 1, 32, false))
+        }
+        "time.now" | "std::time::now" | "std::time::now_ms" => Some(("time", 0, 0, true)),
+        "fs.read_text" | "std::fs::read_text" => Some(("fs.read", 1, 1, true)),
+        "fs.write_text" | "std::fs::write_text" => Some(("fs.write", 2, 2, true)),
+        "fs.exists" | "std::fs::exists" => Some(("fs.read", 1, 1, true)),
+        "net.get" | "std::net::get" | "fetch" => Some(("net", 1, 1, true)),
+        "db.query" | "std::db::query" => Some(("db", 1, 1, true)),
+        "crypto.hash" | "std::crypto::sha256" | "std::crypto::hash" => Some(("crypto", 1, 1, true)),
+        "std::conv::to_str" | "to_str" | "std::conv::to_f64" | "to_f64" | "std::conv::to_i64"
+        | "to_i64" | "std::math::abs" | "math.abs" | "abs" | "std::math::abs_f64" | "abs_f64"
+        | "std::math::sqrt" | "math.sqrt" | "sqrt" | "std::str::len" | "str.len" | "len"
+        | "std::str::upper" | "str.upper" | "std::str::lower" | "str.lower"
+        | "std::str::trim" | "str.trim" => Some(("pure", 1, 1, true)),
+        "std::math::min" | "math.min" | "min" | "std::math::max" | "math.max" | "max"
+        | "std::str::contains" | "str.contains" => Some(("pure", 2, 2, true)),
+        _ => None,
+    };
+
+    match expected {
+        None => Err(format!(
+            "Host import '{}' is not a registered authoritative host function",
+            symbol
+        )),
+        Some((exp_cap, min_arity, max_arity, exp_ret)) => {
+            if capability != exp_cap {
+                return Err(format!(
+                    "Host import '{}' declares capability '{}', expected '{}'",
+                    symbol, capability, exp_cap
+                ));
+            }
+            if arity < min_arity || arity > max_arity {
+                return Err(format!(
+                    "Host import '{}' has invalid arity {} (expected {}..{})",
+                    symbol, arity, min_arity, max_arity
+                ));
+            }
+            if has_return != exp_ret {
+                return Err(format!(
+                    "Host import '{}' has mismatched has_return={} (expected {})",
+                    symbol, has_return, exp_ret
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn verify_module(module: &mut MbcModule) -> Result<(), MvmError> {
-    // 1. Verify capability denies vs requires consistency
+    // 1. Verify capability denies vs requires and provides consistency
     for denied in &module.denies {
         if module
             .requires
             .iter()
-            .any(|r| capability_covers(denied, r) || capability_covers(r, denied))
+            .any(|r| capability_overlaps(denied, r))
         {
             return Err(MvmError::VerificationFailed {
                 function: "<module>".to_string(),
@@ -22,23 +73,61 @@ pub fn verify_module(module: &mut MbcModule) -> Result<(), MvmError> {
                 ),
             });
         }
+        if module
+            .provides
+            .iter()
+            .any(|p| capability_overlaps(denied, p))
+        {
+            return Err(MvmError::VerificationFailed {
+                function: "<module>".to_string(),
+                offset: 0,
+                message: format!(
+                    "Provided capability conflicts with denied capability '{}'",
+                    denied
+                ),
+            });
+        }
     }
 
-    // 2. Verify host import capability legality against module denies
+    // 2. Verify host import contract, denies, and requires legality
     for imp in &module.imports {
-        if module
-            .denies
-            .iter()
-            .any(|d| capability_covers(d, &imp.capability))
-        {
+        if let Err(msg) = validate_import_contract(&imp.symbol, &imp.capability, imp.arity, imp.has_return) {
             return Err(MvmError::VerificationFailed {
                 function: "<imports>".to_string(),
                 offset: 0,
-                message: format!(
-                    "Host import '{}' requires denied capability '{}'",
-                    imp.symbol, imp.capability
-                ),
+                message: msg,
             });
+        }
+        if imp.capability != "pure" {
+            if module
+                .denies
+                .iter()
+                .any(|d| capability_covers(d, &imp.capability))
+            {
+                return Err(MvmError::VerificationFailed {
+                    function: "<imports>".to_string(),
+                    offset: 0,
+                    message: format!(
+                        "Host import '{}' requires denied capability '{}'",
+                        imp.symbol, imp.capability
+                    ),
+                });
+            }
+            let implicit_console = imp.capability == "console" && module.requires.is_empty();
+            let covered = module
+                .requires
+                .iter()
+                .any(|r| capability_covers(r, &imp.capability));
+            if !implicit_console && !covered {
+                return Err(MvmError::VerificationFailed {
+                    function: "<imports>".to_string(),
+                    offset: 0,
+                    message: format!(
+                        "Host import '{}' requires undeclared capability '{}'",
+                        imp.symbol, imp.capability
+                    ),
+                });
+            }
         }
     }
 

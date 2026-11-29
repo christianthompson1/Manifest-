@@ -194,7 +194,14 @@ export function Studio() {
       setOpenFilePaths(visibleFiles.slice(0, 3).map((f) => f.path));
       const activeF = visibleFiles.find((f) => f.path === activeP) || visibleFiles[0];
       if (activeF) {
-        handleRun(loadedProject, activeF);
+        // Defer initial compile+run until after first paint so FCP/shell interaction are not blocked
+        requestAnimationFrame(() => {
+          setTimeout(() => {
+            if (!cancelled) {
+              handleRun(loadedProject, activeF);
+            }
+          }, 0);
+        });
       }
     });
     return () => {
@@ -270,11 +277,11 @@ export function Studio() {
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Add console log
+  // Add console log (bounded to last 500 entries)
   const addConsoleEntry = useCallback((message: string, type: 'output' | 'info' | 'error' | 'build' = 'output') => {
     const time = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     setConsoleEntries((prev) => [
-      ...prev,
+      ...prev.slice(-499),
       {
         id: `log-${Date.now()}-${Math.random()}`,
         timestamp: time,
@@ -283,6 +290,21 @@ export function Studio() {
       },
     ]);
   }, []);
+
+  const addConsoleEntries = useCallback(
+    (messages: string[], type: 'output' | 'info' | 'error' | 'build' = 'output') => {
+      if (messages.length === 0) return;
+      const time = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const batch: ConsoleEntry[] = messages.map((message, idx) => ({
+        id: `log-${Date.now()}-${idx}-${Math.random()}`,
+        timestamp: time,
+        type,
+        message,
+      }));
+      setConsoleEntries((prev) => [...prev, ...batch].slice(-500));
+    },
+    []
+  );
 
   // Update active file content
   const handleFileChange = (newContent: string) => {
@@ -463,9 +485,7 @@ export function Studio() {
         };
         setBuildResult(bRes);
 
-        for (const line of res.logs) {
-          addConsoleEntry(line, res.success ? 'build' : 'error');
-        }
+        addConsoleEntries(res.logs, res.success ? 'build' : 'error');
 
         if (res.success) {
           const entryLabel = res.resolvedEntryPath || currentFile.path;
@@ -490,7 +510,7 @@ export function Studio() {
         setIsCompiling(false);
       }
     },
-    [project, activeFile, activeFilePath, addConsoleEntry]
+    [project, activeFile, activeFilePath, addConsoleEntry, addConsoleEntries]
   );
 
   // Build command: emits real target artifacts (.mbc, .disasm.txt, .wasm, .wat, .rs, .js, bundle.html) into workspace
@@ -574,9 +594,7 @@ export function Studio() {
       };
       setBuildResult(bRes);
 
-      for (const line of buildRes.logs) {
-        addConsoleEntry(line, buildRes.success ? 'build' : 'error');
-      }
+      addConsoleEntries(buildRes.logs, buildRes.success ? 'build' : 'error');
 
       if (buildRes.success && buildRes.artifacts && buildRes.artifacts.length > 0) {
         writeArtifactsToWorkspace(project.id, buildRes.artifacts);
@@ -1018,11 +1036,13 @@ export function Studio() {
             {COMPILER_TARGETS.map((tgt) => (
               <option key={tgt.id} value={tgt.id} disabled={tgt.status === 'planned'}>
                 {tgt.name}
-                {tgt.status === 'planned'
-                  ? ' (Planned)'
-                  : tgt.status === 'requires-toolchain'
+                {tgt.id === 'native'
                   ? ' (rustc)'
-                  : ''}
+                  : tgt.id === 'move'
+                    ? ' (Move CLI)'
+                    : tgt.status === 'planned'
+                      ? ' (Planned)'
+                      : ''}
               </option>
             ))}
           </select>
@@ -1841,6 +1861,33 @@ export function Studio() {
               >
                 <X className="w-5 h-5" />
               </button>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[10px] font-semibold text-[#858585] uppercase tracking-wider">
+                Compiler Target
+              </label>
+              <select
+                aria-label="Mobile Compiler Target"
+                value={project.compilerTarget || 'auto'}
+                onChange={(e) => {
+                  const nextTarget = e.target.value;
+                  const updatedProj = { ...project, compilerTarget: nextTarget, updatedAt: Date.now() };
+                  setProject(updatedProj);
+                  setIsMobileActionsOpen(false);
+                  if (activeFile.language === 'manifest' || activeFile.path.endsWith('.manifest')) {
+                    handleRun(updatedProj, activeFile, nextTarget);
+                  }
+                }}
+                className="w-full h-[38px] px-2.5 rounded-md bg-[#1f1f1f] border border-[#2d2d2d] text-[#cccccc] text-xs outline-none"
+              >
+                <option value="auto">Target: Auto</option>
+                {COMPILER_TARGETS.map((tgt) => (
+                  <option key={tgt.id} value={tgt.id} disabled={tgt.status === 'planned'}>
+                    {tgt.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="grid grid-cols-2 gap-2">

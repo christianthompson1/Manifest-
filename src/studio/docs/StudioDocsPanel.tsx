@@ -118,18 +118,20 @@ struct User {
     number: 4,
     title: 'Capabilities & Transitive Effects',
     category: 'Security',
-    summary: 'Static and runtime security model with requires, denies, and effects clauses.',
-    content: `Security is foundational in Manifest. A program or module cannot access privileged resources (network, filesystem, console, or crypto) unless explicitly declared:
-- requires [net, fs.read]: Declares permitted host capabilities.
-- denies [net]: Explicitly forbids network access.
-- fn calculate() -> i64 effects(pure): Proves that a function has zero side effects, checked up to 3 transitive call hops.`,
+    summary: 'Static and runtime security model with requires, provides, denies, and effects clauses.',
+    content: `Security is foundational in Manifest. A program or module cannot access privileged host providers (console, time, fs, net, db, or crypto) unless explicitly permitted:
+- requires [net, fs.read]: Declares host capabilities requested by the module (hierarchical: fs covers fs.read and fs.write, while fs.read never escalates to fs.write).
+- provides [service_name]: Declares module-provided metadata only. It NEVER authorizes or substitutes for requires.
+- denies [net]: Explicitly forbids capability access within the module and across any imported dependency graph (overrides requires and provides).
+- fn calculate() -> str effects(crypto): Verified statically across call chains and enforced at runtime by HostProviderRegistry with VFS path checks and per-run quotas.`,
     exampleCode: `module secure_vault;
 
-requires [console];
+requires [console, crypto];
+provides [digest_service];
 denies [net, fs];
 
-fn hash_data(input: str) -> i64 effects(pure) {
-    return std::crypto::simple_hash(input);
+fn hash_data(input: str) -> str effects(crypto) {
+    return crypto.hash(input);
 }`,
     exampleTarget: 'mvm',
   },
@@ -240,21 +242,23 @@ fn main() -> i64 effects(console) {
   {
     id: 'standard-library',
     number: 10,
-    title: 'Standard Library Modules (std::*)',
+    title: 'Standard Library & Host Providers',
     category: 'Standard Library',
-    summary: 'Official modules: std::core, std::math, std::string, std::collections, std::net, std::crypto.',
-    content: `Standard modules resolve virtually through the module resolver:
-- std::core: Memory utilities, assertions, identity.
-- std::math: abs, sqrt, min, max, sin, cos, checked pow.
-- std::string: upper, lower, trim, split, contains, replace.
-- std::collections: List, Map, Set data structures.
-- std::crypto: sha256, sha512, hmac (requires [crypto]).
-- std::net: HTTP client fetch (requires [net]).`,
-    exampleCode: `import { abs, sqrt, max } from "std::math";
-import { upper, trim } from "std::string";
+    summary: 'Pure modules (std::core, std::math, std::string, std::collections) and host providers (console, time, fs, net, db, crypto).',
+    content: `Pure standard modules resolve virtually through the module resolver and require zero host capabilities:
+- std::core: Assertions and identity helpers.
+- std::math / math.*: abs, abs_f64, min, max, sqrt, clamp_i64, pow_i64.
+- std::string / std::str: upper, lower, trim, contains, len, concat, is_empty.
+- std::collections / std::result: Option, Result, stack_len.
 
-fn process(val: i64) -> i64 {
-    return max(abs(val), 10);
+Capability-gated host providers (HostProviderRegistry) enforce schema, quota, and sandbox rules:
+- console (console.print), time (time.now), fs (fs.read_text, fs.write_text, fs.exists — sandboxed VFS),
+- crypto (crypto.hash / std::crypto::sha256), net (net.get), db (db.query — fails cleanly without mock data when unconfigured).`,
+    exampleCode: `module stdlib_demo;
+requires [crypto];
+
+fn main() -> str effects(crypto) {
+    return crypto.hash(str.trim("  manifest  "));
 }`,
     exampleTarget: 'mvm',
   },

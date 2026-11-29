@@ -3,6 +3,7 @@ import { CompilerTargetArtifact } from '../targets/target-registry.ts';
 import { AnchorGenerator } from './anchor-generator.ts';
 import { SolanaProgramIR } from './solana-ir.ts';
 import { parseSolanaProgramSource } from './solana-program-parser.ts';
+import { validateSolanaProgramIR } from './solana-validator.ts';
 
 export interface SolanaGeneratedArtifact {
   fileName: string;
@@ -26,6 +27,17 @@ export class SolanaTargetCompiler {
   public readonly fileExtension = 'rs';
 
   public compileProgramIR(program: SolanaProgramIR): SolanaCompileResult {
+    const validationDiagnostics = validateSolanaProgramIR(program);
+    if (validationDiagnostics.some((d) => d.severity === 'error')) {
+      return {
+        success: false,
+        program,
+        artifacts: [],
+        legacyArtifacts: [],
+        diagnostics: validationDiagnostics,
+      };
+    }
+
     try {
       const result = AnchorGenerator.generate(program);
       const snakeName = program.programName.toLowerCase().replace(/[^a-z0-9_]/g, '_') || 'manifest_program';
