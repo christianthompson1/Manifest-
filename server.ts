@@ -14,6 +14,8 @@ import {
   isSolanaProgramSource,
   parseSolanaProgramSource,
 } from './manifest-core/src/index.ts';
+import { executeManifestBackendRequest, HttpMethod } from './manifest-core/src/backend/manifest-server.ts';
+import { transform as esbuildTransform } from 'esbuild';
 import { LiteSVMRunner } from './manifest-core/src/solana/litesvm-runner.ts';
 import { AnchorGenerator } from './manifest-core/src/solana/anchor-generator.ts';
 import { compileSolanaProgramSource } from './manifest-core/src/solana/solana-compiler.ts';
@@ -395,6 +397,123 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
       res.status(isTimeout ? 504 : 500).json({
         success: false,
         error: err.message || String(err),
+      });
+    }
+  });
+
+  // Polyglot TypeScript -> ESM JavaScript Transpiler (pure in-memory esbuild transform, zero fs access)
+  app.post('/api/web/transpile-ts', async (req: Request, res: Response) => {
+    try {
+      const { source, filename = 'app.ts' } = req.body || {};
+      if (!source || typeof source !== 'string') {
+        return res.status(400).json({ success: false, error: 'TypeScript source string is required.' });
+      }
+      if (source.length > 200_000) {
+        return res.status(413).json({ success: false, error: 'TypeScript source exceeds 200 KB limit.' });
+      }
+      const safeName = typeof filename === 'string' ? path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') : 'app.ts';
+      const transformed = await esbuildTransform(source, {
+        loader: 'ts',
+        format: 'esm',
+        target: 'es2022',
+        sourcefile: safeName,
+      });
+      res.json({
+        success: true,
+        jsCode: transformed.code,
+        warnings: transformed.warnings.map((w) => w.text),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'Failed to transpile TypeScript source.',
+      });
+    }
+  });
+
+  // Capability-Bounded Manifest Backend Handler Execution (no host env/fs exposure, bounded step & timeout limits)
+  const ALLOWED_REMOTE_BACKEND_CAPS = new Set(['console', 'crypto', 'fs.read']);
+  const ALLOWED_HTTP_METHODS = new Set<HttpMethod>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']);
+
+  app.post('/api/backend/run', async (req: Request, res: Response) => {
+    try {
+      const { source, method = 'GET', path: reqPath = '/', body, headers, allowedCapabilities, files } = req.body || {};
+      if (!source || typeof source !== 'string') {
+        return res.status(400).json({ ok: false, error: 'Backend Manifest source string is required.' });
+      }
+      if (source.length > 200_000) {
+        return res.status(413).json({ ok: false, error: 'Source exceeds maximum allowed size (200 KB).' });
+      }
+
+      const normMethod = String(method || 'GET').toUpperCase() as HttpMethod;
+      if (!ALLOWED_HTTP_METHODS.has(normMethod)) {
+        return res.status(400).json({ ok: false, error: `Unsupported HTTP method '${normMethod}'.` });
+      }
+
+      const normPath = typeof reqPath === 'string' && reqPath.length <= 1024 ? reqPath : '/';
+
+      // Strict capability ceiling: remote callers may request a subset of safe sandbox capabilities, never host secrets/net/fs.write
+      const requestedCaps: string[] = Array.isArray(allowedCapabilities)
+        ? allowedCapabilities.map((c) => String(c)).filter((c) => ALLOWED_REMOTE_BACKEND_CAPS.has(c))
+        : ['console', 'crypto', 'fs.read'];
+
+      // Validate optional relative .manifest workspace helper files (reject traversal / absolute paths)
+      const safeFiles: Record<string, string> = {};
+      if (files && typeof files === 'object' && !Array.isArray(files)) {
+        let totalBytes = 0;
+        let fileCount = 0;
+        for (const [k, v] of Object.entries(files)) {
+          if (fileCount >= 20) break;
+          if (
+            typeof k !== 'string' ||
+            typeof v !== 'string' ||
+            k.includes('..') ||
+            k.includes('\0') ||
+            path.isAbsolute(k) ||
+            k.startsWith('\\')
+          ) {
+            return res.status(400).json({ ok: false, error: `Unsafe workspace file path '${String(k)}'.` });
+          }
+          totalBytes += v.length;
+          if (totalBytes > 250_000) {
+            return res.status(413).json({ ok: false, error: 'Workspace helper files exceed 250 KB limit.' });
+          }
+          safeFiles[k] = v;
+          fileCount++;
+        }
+      }
+
+      const rawBodyStr =
+        typeof body === 'string' ? body : body !== undefined && body !== null ? JSON.stringify(body) : '';
+
+      const runPromise = executeManifestBackendRequest(
+        source,
+        {
+          method: normMethod,
+          path: normPath,
+          body: body ?? null,
+          rawBody: rawBodyStr,
+          headers: headers && typeof headers === 'object' ? headers : {},
+        },
+        {
+          files: safeFiles,
+          allowedCapabilities: requestedCaps,
+          maxSteps: 200_000,
+        }
+      );
+
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Backend handler timed out after 5000ms')), 5000)
+      );
+
+      const result = await Promise.race([runPromise, timeoutPromise]);
+      return res.status(result.ok ? 200 : result.status || 400).json(result);
+    } catch (err: any) {
+      const isTimeout = Boolean(err?.message?.includes('timed out'));
+      return res.status(isTimeout ? 504 : 500).json({
+        ok: false,
+        status: isTimeout ? 504 : 500,
+        error: err?.message || String(err),
       });
     }
   });

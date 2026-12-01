@@ -20,6 +20,8 @@ import { parseSolanaProgramSource } from './solana/solana-program-parser.ts';
 import { SolanaSimulator } from './solana/solana-simulator.ts';
 import { disassembleMbcInRustVm, executeMbcInRustVm, verifyMbcInRustVm } from './vm/mvm-runner.ts';
 import { PackageManager, OFFICIAL_PACKAGE_REGISTRY } from './package/package-manager.ts';
+import { createDefaultPackageCache } from './package/package-cache.ts';
+import { ManifestHttpServer } from './backend/manifest-server.ts';
 
 function parseFlags(args: string[]): {
   positional: string[];
@@ -27,12 +29,20 @@ function parseFlags(args: string[]): {
   out?: string;
   profile?: SyntaxProfile | 'auto';
   allow: string[];
+  port?: number;
+  host?: string;
+  offline: boolean;
+  strict: boolean;
 } {
   const positional: string[] = [];
   let target: string | undefined;
   let out: string | undefined;
   let profile: SyntaxProfile | 'auto' | undefined;
   const allow: string[] = ['console'];
+  let port: number | undefined;
+  let host: string | undefined;
+  let offline = false;
+  let strict = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -46,11 +56,20 @@ function parseFlags(args: string[]): {
     } else if (a === '--allow') {
       const caps = (args[++i] || '').split(',').map((s) => s.trim()).filter(Boolean);
       allow.push(...caps);
+    } else if (a === '--port') {
+      const parsed = parseInt(args[++i] || '', 10);
+      if (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 65535) port = parsed;
+    } else if (a === '--host') {
+      host = args[++i];
+    } else if (a === '--offline') {
+      offline = true;
+    } else if (a === '--strict') {
+      strict = true;
     } else {
       positional.push(a);
     }
   }
-  return { positional, target, out, profile, allow: Array.from(new Set(allow)) };
+  return { positional, target, out, profile, allow: Array.from(new Set(allow)), port, host, offline, strict };
 }
 
 function loadWorkspaceFiles(entryFile: string): Record<string, string> {
@@ -82,6 +101,7 @@ Usage:
   manifest check <file.manifest> [--profile beginner|professional]
   manifest build <file.manifest> [--target mvm|web-js|wasm|native|solana-sbf|evm-solidity|move|ton-tact] [--out <dir>]
   manifest run <file.manifest|file.mbc> [--target mvm|web-js|wasm|native|solana-sbf|evm-solidity|move|ton-tact] [--allow console,...]
+  manifest serve <file.manifest> [--port 4000] [--host 127.0.0.1] [--allow console,net,crypto]
   manifest ir <file.manifest>
   manifest bytecode <file.manifest> [--out <file.mbc>]
   manifest disassemble <file.manifest|file.mbc>
@@ -89,8 +109,15 @@ Usage:
   manifest migrate <file.manifest> [--profile beginner|professional] [--out <file.manifest>]
   manifest targets
   manifest package init [name]
+  manifest package add <pkg|github:owner/repo@ref> [version]
+  manifest package remove <pkg>
+  manifest package install [--offline]
+  manifest package update [pkg]
   manifest package list
-  manifest package verify
+  manifest package tree
+  manifest package verify [--strict]
+  manifest package cache [list|path|verify]
+  manifest package clean
   manifest add <pkg> [version]
   manifest remove <pkg>
 `);
@@ -107,6 +134,7 @@ async function main(): Promise<void> {
     'check',
     'build',
     'run',
+    'serve',
     'ir',
     'bytecode',
     'disassemble',
@@ -128,83 +156,35 @@ async function main(): Promise<void> {
 
   const flags = parseFlags(restArgs);
 
-  if (command === 'package') {
-    const subCmd = flags.positional[0] || 'list';
-    if (subCmd === 'init') {
-      const name = flags.positional[1] || path.basename(process.cwd());
-      const toml = PackageManager.initPackage(name);
-      const tomlPath = path.resolve('manifest.toml');
-      if (fs.existsSync(tomlPath)) {
-        console.error('Error: manifest.toml already exists');
-        process.exit(1);
-      }
-      fs.writeFileSync(tomlPath, toml, 'utf-8');
-      console.log(`Created manifest.toml for package '${name}'`);
-      return;
-    }
-    if (subCmd === 'verify') {
-      const tomlPath = path.resolve('manifest.toml');
-      if (!fs.existsSync(tomlPath)) {
-        console.error('Error: manifest.toml not found');
-        process.exit(1);
-      }
-      const tomlContent = fs.readFileSync(tomlPath, 'utf-8');
-      const lockPath = path.resolve('manifest.lock');
-      const lockContent = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : undefined;
-      const res = PackageManager.verifyPackage(tomlContent, lockContent);
-      if (!res.ok) {
-        console.error('Package verification failed:');
-        for (const e of res.errors) console.error(`  - ${e}`);
-        process.exit(1);
-      }
-      console.log('Package verification succeeded: manifest.toml and manifest.lock are consistent.');
-      return;
-    }
-    const tomlPath = path.resolve('manifest.toml');
-    if (!fs.existsSync(tomlPath)) {
-      console.log('Available Official Standard Packages:');
-      for (const [pkg, versions] of Object.entries(OFFICIAL_PACKAGE_REGISTRY)) {
-        console.log(`  - ${pkg} (versions: ${versions.map((v) => v.version).join(', ')})`);
-      }
-      return;
-    }
-    const config = PackageManager.parsePackageToml(fs.readFileSync(tomlPath, 'utf-8'));
-    console.log(`Declared dependencies for '${config.name}' v${config.version}:`);
-    for (const [dep, ver] of Object.entries(config.dependencies)) {
-      console.log(`  - ${dep} = "${ver}"`);
-    }
-    return;
-  }
-
-  if (command === 'add') {
-    const pkgName = flags.positional[0];
-    const ver = flags.positional[1] || '^1.0.0';
-    if (!pkgName) {
-      console.error('Usage: manifest add <package-name> [version]');
+  const handleAddPackage = async (pkgSpec: string | undefined, verArg: string) => {
+    if (!pkgSpec) {
+      console.error('Usage: manifest package add <package-name|github:owner/repo@ref> [version]');
       process.exit(1);
     }
     const tomlPath = path.resolve('manifest.toml');
     const tomlContent = fs.existsSync(tomlPath)
       ? fs.readFileSync(tomlPath, 'utf-8')
-      : PackageManager.initPackage('app');
-    const res = PackageManager.addDependency(tomlContent, pkgName, ver);
+      : PackageManager.initPackage(path.basename(process.cwd()) || 'app');
+    const cache = createDefaultPackageCache();
+    const res = await PackageManager.addDependencyAsync(tomlContent, pkgSpec, verArg, {
+      cache,
+      offline: flags.offline,
+    });
     if (!res.ok) {
-      console.error(`Failed to add '${pkgName}':`);
-      for (const d of res.result.diagnostics) console.error(`  [${d.code}] ${d.message}`);
+      console.error(`Failed to add '${pkgSpec}':`);
+      for (const d of res.diagnostics) console.error(`  [${d.code}] ${d.message}`);
       process.exit(1);
     }
     fs.writeFileSync(tomlPath, res.toml, 'utf-8');
     if (res.lock) {
       fs.writeFileSync(path.resolve('manifest.lock'), res.lock, 'utf-8');
     }
-    console.log(`Added dependency '${pkgName}' (${ver}) and updated manifest.lock`);
-    return;
-  }
+    console.log(`Added '${pkgSpec}' (${res.installed.length} resolved package(s) in manifest.lock v2)`);
+  };
 
-  if (command === 'remove') {
-    const pkgName = flags.positional[0];
+  const handleRemovePackage = (pkgName: string | undefined) => {
     if (!pkgName) {
-      console.error('Usage: manifest remove <package-name>');
+      console.error('Usage: manifest package remove <package-name>');
       process.exit(1);
     }
     const tomlPath = path.resolve('manifest.toml');
@@ -224,6 +204,201 @@ async function main(): Promise<void> {
       fs.writeFileSync(path.resolve('manifest.lock'), res.lock, 'utf-8');
     }
     console.log(`Removed dependency '${pkgName}' and updated manifest.lock`);
+  };
+
+  if (command === 'package') {
+    const subCmd = flags.positional[0] || 'list';
+    const cache = createDefaultPackageCache();
+
+    if (subCmd === 'init') {
+      const name = flags.positional[1] || path.basename(process.cwd());
+      const toml = PackageManager.initPackage(name);
+      const tomlPath = path.resolve('manifest.toml');
+      if (fs.existsSync(tomlPath)) {
+        console.error('Error: manifest.toml already exists');
+        process.exit(1);
+      }
+      fs.writeFileSync(tomlPath, toml, 'utf-8');
+      console.log(`Created manifest.toml for package '${name}'`);
+      return;
+    }
+
+    if (subCmd === 'add') {
+      await handleAddPackage(flags.positional[1], flags.positional[2] || '^1.0.0');
+      return;
+    }
+
+    if (subCmd === 'remove') {
+      handleRemovePackage(flags.positional[1]);
+      return;
+    }
+
+    if (subCmd === 'install') {
+      const tomlPath = path.resolve('manifest.toml');
+      if (!fs.existsSync(tomlPath)) {
+        console.error('Error: manifest.toml not found');
+        process.exit(1);
+      }
+      const lockPath = path.resolve('manifest.lock');
+      const tomlContent = fs.readFileSync(tomlPath, 'utf-8');
+      const lockContent = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : undefined;
+      const res = await PackageManager.installDependencies(tomlContent, lockContent, {
+        cache,
+        offline: flags.offline,
+      });
+      if (!res.ok) {
+        console.error('Package install failed:');
+        for (const d of res.diagnostics) console.error(`  [${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      if (res.lock) {
+        fs.writeFileSync(lockPath, res.lock, 'utf-8');
+      }
+      const cacheHits = res.installed.filter((i) => i.fromCache).length;
+      console.log(
+        `Installed ${res.installed.length} package(s) (${cacheHits} from offline cache, lockfile v2 written to manifest.lock)`
+      );
+      return;
+    }
+
+    if (subCmd === 'update') {
+      const tomlPath = path.resolve('manifest.toml');
+      if (!fs.existsSync(tomlPath)) {
+        console.error('Error: manifest.toml not found');
+        process.exit(1);
+      }
+      const lockPath = path.resolve('manifest.lock');
+      const tomlContent = fs.readFileSync(tomlPath, 'utf-8');
+      const lockContent = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : undefined;
+      const targetPkg = flags.positional[1];
+      const res = await PackageManager.updateDependencies(tomlContent, lockContent, targetPkg, {
+        cache,
+        offline: flags.offline,
+      });
+      if (!res.ok) {
+        console.error('Package update failed:');
+        for (const d of res.diagnostics) console.error(`  [${d.code}] ${d.message}`);
+        process.exit(1);
+      }
+      if (res.lock) {
+        fs.writeFileSync(lockPath, res.lock, 'utf-8');
+      }
+      console.log(
+        `Updated ${targetPkg || 'all dependencies'} (${res.installed.length} package(s) locked in manifest.lock v2)`
+      );
+      return;
+    }
+
+    if (subCmd === 'tree') {
+      const tomlPath = path.resolve('manifest.toml');
+      if (!fs.existsSync(tomlPath)) {
+        console.error('Error: manifest.toml not found');
+        process.exit(1);
+      }
+      const tomlContent = fs.readFileSync(tomlPath, 'utf-8');
+      const lockPath = path.resolve('manifest.lock');
+      const lockContent = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : undefined;
+      console.log(PackageManager.formatDependencyTree(tomlContent, lockContent));
+      return;
+    }
+
+    if (subCmd === 'verify') {
+      const tomlPath = path.resolve('manifest.toml');
+      if (!fs.existsSync(tomlPath)) {
+        console.error('Error: manifest.toml not found');
+        process.exit(1);
+      }
+      const tomlContent = fs.readFileSync(tomlPath, 'utf-8');
+      const lockPath = path.resolve('manifest.lock');
+      const lockContent = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf-8') : undefined;
+      const res = await PackageManager.verifyPackageDetailed(tomlContent, lockContent, {
+        cache,
+        strictCache: flags.strict,
+      });
+      if (!res.ok) {
+        console.error('Package verification failed:');
+        for (const e of res.errors) console.error(`  - ${e}`);
+        process.exit(1);
+      }
+      for (const w of res.warnings) {
+        console.log(`  [WARN] ${w}`);
+      }
+      console.log(
+        `Package verification succeeded (lockfile v${res.lockfileVersion}, ${res.verifiedPackages.length} locked package(s) checked).`
+      );
+      return;
+    }
+
+    if (subCmd === 'cache') {
+      const cacheAction = flags.positional[1] || 'list';
+      if (cacheAction === 'path') {
+        console.log(cache.getLocation());
+        return;
+      }
+      const entries = await cache.list();
+      if (cacheAction === 'verify') {
+        let corrupted = 0;
+        for (const e of entries) {
+          const check = await cache.get(e.cacheKey, e.integrity);
+          if (!check.hit) {
+            corrupted++;
+            console.error(`[FAIL] ${e.cacheKey}: ${check.error}`);
+          } else {
+            console.log(`[OK] ${e.cacheKey} (${e.integrity.slice(0, 19)}...)`);
+          }
+        }
+        if (corrupted > 0) process.exit(1);
+        console.log(`Cache verified (${entries.length} package archive(s) intact at ${cache.getLocation()})`);
+        return;
+      }
+      console.log(`Package Cache (${cache.backendName} @ ${cache.getLocation()}):`);
+      if (entries.length === 0) {
+        console.log('  (empty)');
+      } else {
+        for (const e of entries) {
+          console.log(`  - ${e.cacheKey} (${e.byteLength} bytes, ${e.integrity.slice(0, 19)}...)`);
+        }
+      }
+      return;
+    }
+
+    if (subCmd === 'clean') {
+      const removed = await cache.clean();
+      console.log(`Cleared ${removed} cached package artifact(s) from ${cache.getLocation()}`);
+      return;
+    }
+
+    // Default: list
+    const tomlPath = path.resolve('manifest.toml');
+    if (!fs.existsSync(tomlPath)) {
+      console.log('Available Official Standard Packages:');
+      for (const [pkg, versions] of Object.entries(OFFICIAL_PACKAGE_REGISTRY)) {
+        const caps = versions[0]?.requiredCapabilities || [];
+        console.log(
+          `  - ${pkg} (versions: ${versions.map((v) => v.version).join(', ')}) [caps: ${caps.join(', ') || 'pure'}]`
+        );
+      }
+      return;
+    }
+    const config = PackageManager.parsePackageToml(fs.readFileSync(tomlPath, 'utf-8'));
+    const lockPath = path.resolve('manifest.lock');
+    const lock = fs.existsSync(lockPath) ? PackageManager.parseLockfile(fs.readFileSync(lockPath, 'utf-8')) : null;
+    console.log(`Declared dependencies for '${config.name}' v${config.version}:`);
+    for (const [dep, ver] of Object.entries(config.dependencies)) {
+      const locked = lock?.packages?.[dep];
+      const status = locked ? `locked v${locked.version} ${locked.integrity.slice(0, 19)}...` : 'unlocked';
+      console.log(`  - ${dep} = "${ver}" (${status})`);
+    }
+    return;
+  }
+
+  if (command === 'add') {
+    await handleAddPackage(flags.positional[0], flags.positional[1] || '^1.0.0');
+    return;
+  }
+
+  if (command === 'remove') {
+    handleRemovePackage(flags.positional[0]);
     return;
   }
 
@@ -279,6 +454,30 @@ async function main(): Promise<void> {
     for (const w of res.warnings) {
       console.error(`[MIGRATE WARNING] ${w}`);
     }
+    return;
+  }
+
+  if (command === 'serve') {
+    const source = fs.readFileSync(file, 'utf-8');
+    const server = new ManifestHttpServer({
+      port: flags.port ?? 4000,
+      host: flags.host ?? '127.0.0.1',
+      grantedCapabilities: flags.allow,
+    });
+    server.registerCompiledManifestRoute('ANY' as any, '/*', source, {
+      files: loadWorkspaceFiles(file),
+      allowedCapabilities: flags.allow,
+    });
+    const bound = await server.start();
+    console.log(
+      `Manifest HTTP server listening at http://${bound.host}:${bound.port} (capabilities: [${flags.allow.join(', ')}])`
+    );
+    const shutdown = async () => {
+      await server.stop(3000);
+      process.exit(0);
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
     return;
   }
 

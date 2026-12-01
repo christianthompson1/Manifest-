@@ -227,6 +227,10 @@ pub fn fetch_text(url: str) -> str {
 pub fn create_element(tag: str, text: str) -> str {
   return "<" + tag + ">" + text + "</" + tag + ">";
 }
+
+pub fn create_attr_element(tag: str, attr_name: str, attr_val: str, text: str) -> str {
+  return "<" + tag + " " + attr_name + "=\"" + attr_val + "\">" + text + "</" + tag + ">";
+}
 "#,
     },
     StdModuleDef {
@@ -247,6 +251,14 @@ pub fn to_json_bool(b: bool) -> str {
     return "true";
   }
   return "false";
+}
+
+pub fn json_field(key: str, val: str) -> str {
+  return "\"" + key + "\":" + to_json_str(val);
+}
+
+pub fn json_int_field(key: str, val: i64) -> str {
+  return "\"" + key + "\":" + to_json_i64(val);
 }
 
 pub fn wrap_object(body: str) -> str {

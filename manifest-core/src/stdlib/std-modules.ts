@@ -11,6 +11,7 @@ import {
   AUTHORITATIVE_HOST_PROVIDERS,
   HostProviderDescriptor,
 } from '../runtime/host-providers.ts';
+import { BUILTIN_FRAMEWORK_REGISTRY } from '../framework/manifest-framework-modules.ts';
 
 export interface StdModuleDef {
   name: string;
@@ -325,15 +326,37 @@ export class StdLibraryRegistry {
   }
 
   public getModule(name: string): StdModuleDef | undefined {
-    return STD_MODULES[name.toLowerCase()] || STD_MODULES[name];
+    const direct = STD_MODULES[name.toLowerCase()] || STD_MODULES[name];
+    if (direct) return direct;
+    const fw = BUILTIN_FRAMEWORK_REGISTRY.find(
+      (f) => f.importPath === name || f.importPath === name.toLowerCase()
+    );
+    if (!fw) return undefined;
+    return {
+      name: fw.importPath,
+      capabilities: fw.capabilities,
+      description: fw.description,
+      source: fw.source,
+    };
   }
 
   public isStdModule(name: string): boolean {
-    return name in STD_MODULES || name.toLowerCase() in STD_MODULES;
+    if (name in STD_MODULES || name.toLowerCase() in STD_MODULES) return true;
+    return BUILTIN_FRAMEWORK_REGISTRY.some(
+      (f) => f.importPath === name || f.importPath === name.toLowerCase()
+    );
   }
 
   public listModules(): StdModuleDef[] {
-    return Object.values(STD_MODULES);
+    return [
+      ...Object.values(STD_MODULES),
+      ...BUILTIN_FRAMEWORK_REGISTRY.map((fw) => ({
+        name: fw.importPath,
+        capabilities: fw.capabilities,
+        description: fw.description,
+        source: fw.source,
+      })),
+    ];
   }
 
   public listHostProviders(): readonly HostProviderDescriptor[] {

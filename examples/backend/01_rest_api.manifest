@@ -1,0 +1,43 @@
+module rest_api_service;
+
+requires console, crypto, fs.read;
+
+import {
+    AppConfig,
+    HttpResponse,
+    make_app_config,
+    validate_required_field,
+    res_ok,
+    res_bad_request,
+    format_http_wire
+} from "manifest/server";
+import {
+    json_field,
+    json_int_field,
+    json_object
+} from "manifest/json";
+
+fn handle_request(service_name: str, item_name: str) -> HttpResponse effects(crypto) {
+    let check: Result<str, str> = validate_required_field("item", item_name);
+    match check {
+        Ok(clean_item) => {
+            let digest: str = std::crypto::sha256(clean_item);
+            let payload: str = json_object([
+                json_field("service", service_name),
+                json_field("item", clean_item),
+                json_field("checksum", digest)
+            ]);
+            return res_ok(payload);
+        },
+        Err(reason) => {
+            return res_bad_request(reason);
+        },
+    }
+}
+
+fn main() -> i64 effects(console, crypto) {
+    let cfg: AppConfig = make_app_config("inventory-api", "production", 4000);
+    let response: HttpResponse = handle_request(cfg.app_name, "manifest-widget");
+    console.print(format_http_wire(response));
+    return response.status;
+}

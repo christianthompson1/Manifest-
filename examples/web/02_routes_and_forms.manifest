@@ -1,0 +1,34 @@
+module web_routes_and_forms;
+
+requires console;
+
+import {
+    WebRoute,
+    FormValidation,
+    resolve_web_route,
+    validate_required,
+    validate_min_len,
+    page_shell,
+    state_badge,
+    render_manifest_mount_marker
+} from "manifest/web";
+
+fn main() -> i64 effects(console) {
+    let routes: Array<WebRoute> = [
+        WebRoute { path: "/", title: "Account Signup", view: "signup-form" },
+        WebRoute { path: "/settings", title: "Settings", view: "settings-panel" }
+    ];
+
+    let active: WebRoute = resolve_web_route(routes, "/");
+    let check_name: FormValidation = validate_required("username", "manifest_dev");
+    let check_len: FormValidation = validate_min_len("username", "manifest_dev", 4);
+
+    let mut status_text: str = "valid";
+    if !(check_name.valid && check_len.valid) {
+        status_text = check_len.message;
+    }
+
+    let body: str = page_shell(active.title, state_badge("username", status_text));
+    console.print(render_manifest_mount_marker(active.path, active.title, body));
+    return 0;
+}

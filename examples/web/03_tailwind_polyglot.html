@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Offline Tailwind CSS + Manifest Polyglot</title>
+  <link rel="stylesheet" href="03_tailwind.css">
+</head>
+<body class="bg-slate-900 text-slate-100 p-6 font-sans">
+  <div class="max-w-md mx-auto rounded border border-slate-700 bg-slate-800 p-4 space-y-2">
+    <h1 class="text-lg font-semibold text-white">Offline Tailwind Preset Active</h1>
+    <p class="text-xs text-slate-400">Rendered inside sandboxed iframe without CDN network access.</p>
+    <div id="manifest-root" class="pt-2"></div>
+  </div>
+  <script type="application/manifest" src="01_helper.manifest"></script>
+</body>
+</html>

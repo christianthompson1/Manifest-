@@ -1,0 +1,16 @@
+module web_helper_widget;
+
+requires console;
+
+import { element_with_class, render_manifest_mount_marker } from "manifest/web";
+import { json_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console) {
+    let meta: str = json_object([
+        json_field("component", "status-widget"),
+        json_field("engine", "rust-mvm")
+    ]);
+    let html: str = element_with_class("div", "text-emerald-400 font-mono text-sm", "Compiled Manifest Widget: " + meta);
+    console.print(render_manifest_mount_marker("/", "Widget Home", html));
+    return 0;
+}

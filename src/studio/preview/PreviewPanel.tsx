@@ -34,8 +34,6 @@ import { BuildResult } from '../types.ts';
 import { UnifiedExecutionResult } from '../execution/execution-types.ts';
 import { runManifestPipeline, decodeMbcFileContent } from '../compiler-service.ts';
 import { executeMbcInRustVm, decodeMbcContainer, capabilityCovers } from '../../../manifest-core/src/index.ts';
-import { AnchorGenerator } from '../../../manifest-core/src/solana/anchor-generator.ts';
-import { SolanaSimulator } from '../../../manifest-core/src/solana/solana-simulator.ts';
 import { escapeHtml, escapeInlineJsForScriptTag } from '../utils/security-sanitize.ts';
 
 export function generatePreviewErrorHtml(diagnostics: any[] = [], fallbackError?: string): string {
@@ -172,6 +170,8 @@ export interface PreviewPanelProps {
   onClose?: () => void;
   onOutputMessage?: (msg: string) => void;
   onClearConsole?: () => void;
+  activeFilePath?: string;
+  activeFileLanguage?: string;
 }
 
 export const PreviewPanel: React.FC<PreviewPanelProps> = ({
@@ -182,6 +182,8 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
   onClose,
   onOutputMessage,
   onClearConsole,
+  activeFilePath,
+  activeFileLanguage,
 }) => {
   const [reloadKey, setReloadKey] = useState<number>(0);
   const [previewLogs, setPreviewLogs] = useState<string[]>([]);
@@ -192,6 +194,8 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
     'console' | 'bytecode' | 'capabilities' | 'ir' | 'target' | 'state' | 'elements' | 'events' | 'solana' | 'build'
   >('console');
   const [codeTarget, setCodeTarget] = useState<'primary' | 'rust'>('primary');
+  const [rustGeneratedPreview, setRustGeneratedPreview] = useState<string>('');
+  const [simulatedSolanaAccounts, setSimulatedSolanaAccounts] = useState<Record<string, any>>({});
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -207,6 +211,14 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
       'native',
     ]);
 
+    const ALLOWED_BRIDGE_TYPES = new Set([
+      'preview-console',
+      'manifest-output',
+      'manifest-state',
+      'manifest-event',
+      'manifest-playground-compile',
+    ]);
+
     const handleMessage = async (event: MessageEvent) => {
       // Security check: Only accept messages originating from our active sandboxed iframe window
       const activeWin = iframeRef.current?.contentWindow;
@@ -215,10 +227,17 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
       }
 
       const data = event.data;
-      if (!data || typeof data !== 'object') return;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+      if (typeof data.type !== 'string' || !ALLOWED_BRIDGE_TYPES.has(data.type)) return;
+      // Reject oversized untrusted bridge messages (> 128 KB)
+      try {
+        if (JSON.stringify(data).length > 131_072) return;
+      } catch {
+        return;
+      }
 
       if (data.type === 'preview-console') {
-        const line = `[${String(data.level || 'log').toUpperCase()}] ${String(data.payload || '')}`;
+        const line = `[${String(data.level || 'log').slice(0, 12).toUpperCase()}] ${String(data.payload || '').slice(0, 4096)}`;
         setPreviewLogs((prev) => [...prev.slice(-499), line]);
         onOutputMessage?.(line);
       } else if (data.type === 'manifest-output') {
@@ -342,6 +361,7 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
               `Artifacts: ${res.artifacts.map((a) => `${a.fileName} (${a.sizeBytes} B)`).join(', ')}`
             );
             if (res.ir?.solanaProgram) {
+              const { SolanaSimulator } = await import('../../../manifest-core/src/solana/solana-simulator.ts');
               const sim = new SolanaSimulator(res.ir.solanaProgram);
               sim.initializeDefaultAccounts();
               const ix0 = res.ir.solanaProgram.instructions?.[0];
@@ -428,63 +448,55 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
     [buildResult, executionResult]
   );
 
-  // Generate Rust Anchor code preview for Solana projects or tabs
-  const getRustGeneratedCode = (): string => {
-    if (!buildResult?.ir) return '// No Solana IR available in current build.';
-    try {
-      const solanaProgram = (buildResult.ir as any).solanaProgram || {
-        programName: buildResult.ir.appName || 'CounterProgram',
-        programId: 'Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS',
-        accounts: [
-          {
-            name: `${buildResult.ir.appName || 'Counter'}State`,
-            fields: [{ name: 'count', fieldType: 'u64' }, { name: 'authority', fieldType: 'pubkey' }],
-          },
-        ],
-        instructions: [
-          {
-            name: 'increment',
-            accounts: [
-              { name: 'state', isMut: true, isSigner: false, accountType: `${buildResult.ir.appName || 'Counter'}State` },
-              { name: 'authority', isMut: true, isSigner: true },
-            ],
-            requires: ['signer = authority'],
-            mutations: [{ target: 'state.count', expression: 'state.count + 1' }],
-            cpis: [],
-          },
-        ],
-      };
-      return AnchorGenerator.generate(solanaProgram).rustCode;
-    } catch (e: any) {
-      return `// Error generating Rust: ${e.message}`;
+  // Lazy load Solana Rust generator & simulator only when Solana Inspector tab or Rust view is opened
+  useEffect(() => {
+    if (!isInspectorOpen || (inspectorTab !== 'solana' && !(inspectorTab === 'target' && codeTarget === 'rust'))) {
+      return;
     }
-  };
-
-  // Run fast simulated Solana accounts inspection
-  const getSimulatedSolanaState = () => {
-    const dummyProgram = {
-      programName: buildResult?.ir?.appName || 'CounterProgram',
-      programId: 'Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS',
-      accounts: [
-        {
-          name: 'CounterState',
-          fields: [{ name: 'count', fieldType: 'u64' }, { name: 'authority', fieldType: 'pubkey' }],
-        },
-      ],
-      instructions: [
-        {
-          name: 'increment',
-          accounts: [{ name: 'state', isMut: true, isSigner: false }],
-          requires: ['signer = authority'],
-          mutations: [{ target: 'state.count', expression: 'state.count + 1' }],
-          cpis: [],
-        },
-      ],
+    let cancelled = false;
+    (async () => {
+      try {
+        const [{ AnchorGenerator }, { SolanaSimulator }] = await Promise.all([
+          import('../../../manifest-core/src/solana/anchor-generator.ts'),
+          import('../../../manifest-core/src/solana/solana-simulator.ts'),
+        ]);
+        if (cancelled) return;
+        const solanaProgram = (buildResult?.ir as any)?.solanaProgram || {
+          programName: buildResult?.ir?.appName || 'CounterProgram',
+          programId: 'Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS',
+          accounts: [
+            {
+              name: `${buildResult?.ir?.appName || 'Counter'}State`,
+              fields: [{ name: 'count', fieldType: 'u64' }, { name: 'authority', fieldType: 'pubkey' }],
+            },
+          ],
+          instructions: [
+            {
+              name: 'increment',
+              accounts: [
+                { name: 'state', isMut: true, isSigner: false, accountType: `${buildResult?.ir?.appName || 'Counter'}State` },
+                { name: 'authority', isMut: true, isSigner: true },
+              ],
+              requires: ['signer = authority'],
+              mutations: [{ target: 'state.count', expression: 'state.count + 1' }],
+              cpis: [],
+            },
+          ],
+        };
+        setRustGeneratedPreview(AnchorGenerator.generate(solanaProgram).rustCode);
+        const sim = new SolanaSimulator(solanaProgram as any);
+        sim.initializeDefaultAccounts();
+        setSimulatedSolanaAccounts(sim.exportAccounts());
+      } catch (e: any) {
+        if (!cancelled) {
+          setRustGeneratedPreview(`// Error loading Solana inspector: ${e?.message || String(e)}`);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
     };
-    const sim = new SolanaSimulator(dummyProgram as any);
-    sim.initializeDefaultAccounts();
-    return sim.exportAccounts();
-  };
+  }, [isInspectorOpen, inspectorTab, codeTarget, buildResult]);
 
   const hasErrors =
     executionResult !== undefined && executionResult !== null
@@ -576,6 +588,40 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Compact Context Bar: File Kind · Runtime Engine · Capabilities · Offline Status */}
+      {(executionResult || activeFilePath) && (
+        <div className="h-6 border-b border-[#2d2d2d] bg-[#181818] px-3 flex items-center justify-between text-[10px] font-mono text-[#858585] select-none shrink-0">
+          <div className="flex items-center gap-2 truncate">
+            <span className="text-[#cccccc]">
+              {executionResult?.projectKind === 'web'
+                ? 'Polyglot Web'
+                : activeFileLanguage === 'manifest'
+                ? 'Manifest v1'
+                : (activeFileLanguage || 'file').toUpperCase()}
+            </span>
+            <span>&bull;</span>
+            <span className="text-[#9cdcfe]">
+              {executionResult?.targetId
+                ? `Runtime: ${executionResult.targetId}`
+                : executionResult?.projectKind === 'web'
+                ? 'Sandboxed Iframe'
+                : executionResult?.projectKind === 'wasm'
+                ? 'Host WebAssembly'
+                : 'Ready'}
+            </span>
+            {(executionResult?.capabilityAudit?.required?.length || buildResult?.capabilityAudit?.required?.length) ? (
+              <>
+                <span>&bull;</span>
+                <span className="text-[#ce9178] truncate">
+                  caps: {(executionResult?.capabilityAudit?.required || buildResult?.capabilityAudit?.required || []).join(', ')}
+                </span>
+              </>
+            ) : null}
+          </div>
+          <span className="text-[#89d185] shrink-0">Offline Sandbox</span>
+        </div>
+      )}
 
       {/* Main Full Application Canvas (Background: #1f1f1f) */}
       <div className="flex-1 overflow-hidden relative bg-[#1f1f1f] flex flex-col">
@@ -863,7 +909,7 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
                   <pre className="text-[11px] text-[#d4d4d4] leading-relaxed overflow-x-auto p-2 bg-[#1f1f1f] rounded border border-[#2d2d2d]">
                     {codeTarget === 'primary'
                       ? executionResult?.outputCode || buildResult?.outputCode || '// No target code emitted'
-                      : getRustGeneratedCode()}
+                      : rustGeneratedPreview || '// Loading Solana Rust output...'}
                   </pre>
                 </div>
               )}
@@ -881,7 +927,7 @@ export const PreviewPanel: React.FC<PreviewPanelProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-mono text-[11px]">
-                    {Object.entries(getSimulatedSolanaState()).map(([pk, acc]: [string, any]) => (
+                    {Object.entries(simulatedSolanaAccounts).map(([pk, acc]: [string, any]) => (
                       <div key={pk} className="p-2.5 rounded bg-[#1f1f1f] border border-[#2d2d2d] space-y-1">
                         <div className="flex justify-between items-center text-[#858585]">
                           <span>Account: {pk.substring(0, 10)}...</span>

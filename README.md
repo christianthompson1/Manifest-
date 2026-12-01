@@ -52,7 +52,8 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 - **[Virtual Machine Specification (`docs/VM_SPEC.md`)](./docs/VM_SPEC.md)** — Rust MVM architecture (`mvm-core`, `mvm-cli`, `mvm-wasm`), memory model, resource bounds, and WASM host ABI.
 - **[Compiler Targets (`docs/COMPILER_TARGETS.md`)](./docs/COMPILER_TARGETS.md)** — Honest support levels, artifacts, execution engines, and host toolchain requirements across all 8 targets (`mvm`, `web-js`, `wasm`, `native`, `solana-sbf`, `evm-solidity`, `move`, `ton-tact`).
 - **[Standard Library (`docs/STANDARD_LIBRARY.md`)](./docs/STANDARD_LIBRARY.md)** — `std::*` modules, signatures, and required host capabilities.
-- **[Package & Dependency Management (`docs/PACKAGES.md`)](./docs/PACKAGES.md)** — Package configuration (`manifest.toml`), deterministic lockfile (`manifest.lock`), SemVer rules, and resolution.
+- **[Package & Dependency Management (`docs/PACKAGES.md`)](./docs/PACKAGES.md)** — Expanded `manifest.toml`, lockfile v2 (`manifest.lock`), GitHub commit-SHA pinning, untrusted archive security validation, capability policy enforcement, and persistent offline cache.
+- **[Web Framework (`docs/WEB_FRAMEWORK.md`)](./docs/WEB_FRAMEWORK.md)** & **[Backend HTTP Spec (`docs/BACKEND_SPEC.md`)](./docs/BACKEND_SPEC.md)** — Canonical `manifest/web`, `manifest/server`, `manifest/json`, polyglot HTML/Tailwind/TS/WASM workspaces, and 6-tier foreign interop / escape hatches.
 - **[Contribution Guide (`CONTRIBUTING.md`)](./CONTRIBUTING.md)** — Development standards, repository layout, and verification commands.
 - **[Security & Capability Model (`docs/SECURITY_MODEL.md`)](./docs/SECURITY_MODEL.md)** — Compile-time transitive effect verification, Rust MVM runtime capability gates, and browser preview sandboxing.
 - **[System Architecture (`docs/ARCHITECTURE.md`)](./docs/ARCHITECTURE.md)** — Complete compiler, Rust VM, and Manifest Studio IDE architecture.
@@ -69,33 +70,39 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 # 1. Type-check TypeScript across manifest-core and Manifest Studio
 npm run lint
 
-# 2. Run Stage 6/7/8/9 Rust engine, canonical v1.0, 8-target verification, stdlib & capability enforcement, Solana LiteSVM, Orchestrator, Editor & v1.0 upgrade test suites
+# 2. Run Stage 6-11 test suites, Solana LiteSVM, Orchestrator, Editor & v1.0 upgrade suites
 npm run manifest:test
 
-# 3. Run Stage 6, Stage 7, Stage 8 & Stage 9 verification suites directly
+# 3. Run individual Stage verification suites
 npm run manifest:test:stage6
 npm run manifest:test:stage7
 npm run manifest:test:stage8
 npm run manifest:test:stage9
+npm run manifest:test:stage10
+npm run manifest:test:stage11
 
-# 4. Run Track A & Batch 1 security/honesty regression suites
-npx tsx manifest-core/tests/run_track_a_tests.ts
-npx tsx manifest-core/tests/run_batch1_security_and_honesty_tests.ts
-
-# 5. Run compiler, TS evaluator, Direct WASM, and Rust MVM benchmarks
+# 4. Run compiler, TS evaluator, Direct WASM, and Rust MVM benchmarks
 npm run manifest:bench
 
-# 6. Use the Manifest v1.0 CLI directly (including explicit opt-in v0.x migration)
+# 5. Use the Manifest v1.0 CLI directly
 npm run manifest:run -- check examples/professional/01_algorithms_and_enums.manifest
 npm run manifest:run -- run examples/professional/01_algorithms_and_enums.manifest
+npm run manifest:run -- serve examples/backend/01_rest_api.manifest --port 4000 --allow console,crypto
 npm run manifest:run -- disassemble examples/beginner/01_basics_and_loops.manifest
-npm run manifest:run -- migrate legacy_v0.manifest --profile professional
 npm run manifest:run -- targets
-npm run manifest:run -- package list
-npm run manifest:run -- package verify
 
-# 8. Start full-stack development server (Port 3000) or build production bundle
+# 6. Package Manager CLI commands
+npm run manifest:run -- package init my-app
+npm run manifest:run -- package add json ^1.0.0
+npm run manifest:run -- package install --offline
+npm run manifest:run -- package tree
+npm run manifest:run -- package verify --strict
+npm run manifest:run -- package cache list
+npm run manifest:run -- package clean
+
+# 7. Start full-stack development server (Port 3000) or build production bundle
 npm run dev
 npm run build
 ```
+
 

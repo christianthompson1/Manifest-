@@ -1,44 +1,57 @@
-# Manifest Web Application Framework (Phase 6)
+# Manifest Web Application Framework & Polyglot Interop (Stage 10)
 
-The Manifest Web Application Framework provides a declarative, reactive, and capability-hardened frontend development system implemented entirely in the native Manifest compiler pipeline and Web/JS runtime.
+**Core Modules:**
+- Canonical Manifest standard modules: `manifest/web`, `manifest/json` (`manifest-core/src/framework/manifest-framework-modules.ts`)
+- Host DOM & Sanitization Bridge: `manifest-core/src/web/manifest-web.ts`
+- Polyglot Studio Bundler: `src/studio/execution/static-web-execution-provider.ts`
+- Foreign Library Interop & Escape Hatches: `manifest-core/src/interop/foreign-interop.ts`
 
-## Core Capabilities
+---
 
-1. **Virtual DOM Architecture**:
-   - `h(tag, props, ...children)` creates structured VNodes with attributes, styles, and event listeners.
-   - Component composition with props, children, and keyed reconciliation for lists.
-   - `renderVNodeToDOM(vnode)` lowers VNodes directly into real DOM elements.
-   - `mountManifestApp(container, rootComponent)` mounts interactive apps with `requestAnimationFrame` batching.
+## 1. Canonical Manifest Web Modules (`manifest/web` & `manifest/json`)
 
-2. **Fine-Grained Reactive State**:
-   - `createState<T>(initial)` creates reactive signal primitives supporting `.value`, `.update(fn)`, and `.subscribe(listener)`.
-   - `computed<T>(fn)` creates derived signals with automatic dependency tracking. When referenced states change, derived signals automatically recalculate without manual subscription management.
+Web-capable Manifest programs are written in canonical v1 syntax (Beginner or Professional profile) and compiled through the authoritative Rust compiler (`manifest-compiler` -> Typed MIR -> `.mbc` or `web-js`):
 
-3. **Typed Browser Events**:
-   - Event normalization for `onClick`, `onInput`, `onChange`, `onSubmit`, `onKeyDown`, `onFocus`, and `onBlur`.
-   - Synthetic event binding with automatic bubbling prevention and form control synchronization.
+```manifest
+module app_web;
+requires console;
 
-4. **Client-Side SPA Router**:
-   - `createRouter({ routes, mode, fallbackComponent })` provides single-page application routing.
-   - Supports both `hash` (`#/...`) and `history` HTML5 navigation modes.
-   - Dynamic route parameter matching (e.g. `/users/:id` extracts `id`).
-   - Query string parser and reactive `currentRoute` state.
-   - Navigation guards via `canActivate: () => boolean`.
+import { WebRoute, resolve_web_route, page_shell, render_manifest_mount_marker } from "manifest/web";
+import { json_field, json_object } from "manifest/json";
+```
 
-5. **Typed Form Validation**:
-   - `FormField<T>` wraps form inputs with validation rules and dirty/touched tracking.
-   - `Validators.required()`, `Validators.minLength(n)`, `Validators.email()`, and `Validators.pattern(regex)`.
-   - `FormModel` validates all fields simultaneously and provides sanitized values for submission.
+When executed in the browser preview or `web-js` harness:
+- Programs emitting `<!--MANIFEST_DOM:{"route":"...","title":"..."}--><html>...` mount cleanly into `#manifest-root` via `mountCompiledManifestOutput()`.
+- Mounted HTML passes through `sanitizeRenderedHtmlFragment()`, which strips active tags (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<meta>`, `<base>`, `<svg>`, `<math>`), inline `on*` event attributes, and `javascript:`/`vbscript:`/`data:text/html` URIs before insertion via `DOMParser`.
 
-6. **Scoped Dynamic Styling**:
-   - `createScopedStyle(cssBody)` hashes and injects CSS rules with unique `.m-style-xxxx` classes into the document stylesheet.
-   - Prevents selector leakage across components while avoiding runtime CSS-in-JS bloat.
+---
 
-7. **Capability-Gated Host Integration**:
-   - Modules declare capabilities in source:
-     ```manifest
-     module my_web_app;
-     requires net, ui;
-     ```
-   - HTTP `fetch` requires `net` capability. Unauthorized attempts raise `CapabilityDenied`.
-   - Persistent storage (`localStorage` / `sessionStorage`) requires `storage` or `fs` capability.
+## 2. Polyglot Web Workspaces (HTML + CSS + Tailwind + JS/TS + WASM + Manifest)
+
+Manifest Studio's `StaticWebExecutionProvider` supports mixed-technology web workspaces anchored by an HTML entry file (`index.html`):
+- `<script type="application/manifest" src="...">`: Compiled through the Rust compiler + `web-js` backend and executed safely inside the preview sandbox.
+- `<script src="*.ts">`: Transpiled on-demand via `/api/web/transpile-ts` (in Studio) or in-process `esbuild` (in Node/CLI verification). Standalone `.ts` files outside HTML workspaces remain explicitly non-executable.
+- Tailwind CSS (`@import "tailwindcss"` or utility classes): Automatically receives an offline core utility stylesheet (`OFFLINE_TAILWIND_CORE_CSS`) in Studio sandbox previews without external CDN network access.
+- `.wasm` binaries in the workspace: Exposed to preview scripts via `window.__manifestLoadWasm(path, imports)`.
+
+---
+
+## 3. Foreign Library Interoperability & Explicit Escape Hatches
+
+Foreign code and libraries are classified into six explicit interop tiers (`AUTHORITATIVE_FOREIGN_INTEGRATIONS`), each declaring its import mechanism, type conversion, memory ownership, error propagation, required capabilities, resource limits, sandbox model, integrity check, and offline availability:
+
+1. `browser-js` (e.g. Lucide SVG adapter, Tailwind CSS utilities)
+2. `nodejs-pkg` (e.g. server/CLI `esbuild` TypeScript transpiler)
+3. `native-ffi` (host `rustc` compilation via CLI `--target native`)
+4. `wasm-module` (isolated W3C `WebAssembly.Memory` instances with page limits)
+5. `http-rpc` (capability-gated server proxies such as `/api/solana/rpc`)
+6. `external-runtime` (fail-closed subprocess boundaries in CLI/server mode; unavailable in browser sandbox)
+
+All escape hatches require an explicit `EscapeHatchContract` (`validateEscapeHatchContract` / `executeEscapeHatch`) with `inheritsManifestGuarantees: false`—external code never silently inherits Manifest static type checking or MVM determinism.
+
+---
+
+## 4. Browser Preview Security Boundary
+
+- Studio previews run inside `<iframe sandbox="allow-scripts">` with zero direct access to the parent Studio DOM or server credentials.
+- `PreviewPanel` validates `event.source === iframeRef.current?.contentWindow`, payload size limits (`<= 128 KB`), and explicit message types (`preview-console`, `manifest-output`, `manifest-state`, `manifest-event`, `manifest-playground-compile`).

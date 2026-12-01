@@ -1066,3 +1066,86 @@ export function mountManifestApp(
     },
   };
 }
+
+// ----------------------------------------------------------------------------
+// 8. Compiled Manifest (`manifest/web`) DOM Mounting & Safe Sanitization
+// ----------------------------------------------------------------------------
+export interface ParsedManifestDomOutput {
+  route?: string;
+  title?: string;
+  html: string;
+}
+
+export function parseManifestDomMarker(rawOutput: string): ParsedManifestDomOutput | null {
+  if (!rawOutput || typeof rawOutput !== 'string') return null;
+  const prefix = '<!--MANIFEST_DOM:';
+  const startIdx = rawOutput.indexOf(prefix);
+  if (startIdx === -1) return null;
+  const jsonStart = startIdx + prefix.length;
+  const endIdx = rawOutput.indexOf('-->', jsonStart);
+  if (endIdx === -1) return null;
+
+  const metaJson = rawOutput.slice(jsonStart, endIdx);
+  const html = rawOutput.slice(endIdx + 3);
+  try {
+    const meta = JSON.parse(metaJson);
+    return {
+      route: typeof meta?.route === 'string' ? meta.route : undefined,
+      title: typeof meta?.title === 'string' ? meta.title : undefined,
+      html,
+    };
+  } catch {
+    return { html };
+  }
+}
+
+export function sanitizeRenderedHtmlFragment(html: string): string {
+  if (!html) return '';
+  let clean = html;
+  let prev = '';
+  do {
+    prev = clean;
+    // Strip dangerous active tags iteratively to prevent nested-tag bypasses
+    clean = clean.replace(/<\s*(script|iframe|object|embed|meta|base|svg|math)\b[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '');
+    clean = clean.replace(/<\s*(script|iframe|object|embed|meta|base|svg|math)\b[^>]*\/?>/gi, '');
+    // Strip inline event handler attributes (e.g., onclick=...)
+    clean = clean.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    // Block javascript:, vbscript:, and data:text/html URLs in href/src/action
+    clean = clean.replace(
+      /\b(href|src|action)\s*=\s*(["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html):?[\s\S]*?\2/gi,
+      '$1=$2#$2'
+    );
+  } while (clean !== prev);
+  return clean;
+}
+
+export function mountCompiledManifestOutput(
+  container: HTMLElement,
+  rawOutput: string
+): { mountedDom: boolean; route?: string; title?: string } {
+  const parsed = parseManifestDomMarker(rawOutput);
+  if (!parsed) {
+    container.textContent = rawOutput;
+    return { mountedDom: false };
+  }
+
+  const safeHtml = sanitizeRenderedHtmlFragment(parsed.html);
+  if (typeof DOMParser !== 'undefined') {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(safeHtml, 'text/html');
+    const frag = document.createDocumentFragment();
+    while (doc.body.firstChild) {
+      frag.appendChild(doc.body.firstChild);
+    }
+    container.replaceChildren(frag);
+  } else {
+    container.innerHTML = safeHtml;
+  }
+
+  return {
+    mountedDom: true,
+    route: parsed.route,
+    title: parsed.title,
+  };
+}
+

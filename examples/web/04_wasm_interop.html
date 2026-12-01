@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>WASM Host Interop Example</title>
+</head>
+<body class="bg-slate-900 text-slate-100 p-6 font-mono">
+  <h1 class="text-base font-bold">WebAssembly Workspace Loader</h1>
+  <pre id="wasm-out" class="mt-3 text-xs text-emerald-400">Waiting for window.__manifestLoadWasm...</pre>
+  <script>
+    (async () => {
+      const el = document.getElementById('wasm-out');
+      if (typeof window.__manifestLoadWasm === 'function') {
+        el.textContent = 'Host WASM loader registered cleanly in sandboxed preview.';
+      } else {
+        el.textContent = 'Run inside Manifest Studio Polyglot Web Preview to attach workspace .wasm binaries.';
+      }
+    })();
+  </script>
+</body>
+</html>

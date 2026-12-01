@@ -60,6 +60,7 @@ import { SolanaWalletService, WalletState, SolanaNetwork } from '../services/sol
 import { HeliusPriorityFeeProvider, PriorityFeeEstimate, PriorityFeeLevel } from '../services/priority-fees.ts';
 import { LibraryRegistry } from '../../../manifest-core/src/libraries/library-registry.ts';
 import { PackageManager, OFFICIAL_PACKAGE_REGISTRY } from '../../../manifest-core/src/package/package-manager.ts';
+import { createDefaultPackageCache, CachedPackageSummary } from '../../../manifest-core/src/package/package-cache.ts';
 import { StdLibraryRegistry, StdModuleDef } from '../../../manifest-core/src/stdlib/std-modules.ts';
 import { ProjectTree } from '../explorer/ProjectTree.tsx';
 import { AssetManagerPanel } from '../assets/AssetManagerPanel.tsx';
@@ -132,6 +133,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [verifyStatus, setVerifyStatus] = useState<{ checked: boolean; ok: boolean; errors: string[] } | null>(null);
   const [stdlibFilter, setStdlibFilter] = useState('');
   const [copiedModule, setCopiedModule] = useState<string | null>(null);
+  const [cachedArtifacts, setCachedArtifacts] = useState<CachedPackageSummary[]>([]);
+  const [showDepTree, setShowDepTree] = useState(false);
+  const [pkgBusy, setPkgBusy] = useState(false);
+
+  const packageCache = useMemo(() => createDefaultPackageCache(), []);
+
+  const refreshPackageCacheList = async () => {
+    try {
+      const entries = await packageCache.list();
+      setCachedArtifacts(entries);
+    } catch {
+      setCachedArtifacts([]);
+    }
+  };
+
+  useEffect(() => {
+    if (activeActivity === 'packages') {
+      void refreshPackageCacheList();
+    }
+  }, [activeActivity]);
 
   // Solana live state
   const walletService = SolanaWalletService.getInstance();
@@ -678,17 +699,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             const manifestFile = project.files.find((f) => f.path === 'manifest.toml');
             const lockFile = project.files.find((f) => f.path === 'manifest.lock');
 
-            let parsedConfig = null;
-            let parseError = '';
+            let parsedConfig: ReturnType<typeof PackageManager.parsePackageToml> | null = null;
             if (manifestFile) {
               try {
                 parsedConfig = PackageManager.parsePackageToml(manifestFile.content);
-              } catch (err: any) {
-                parseError = err.message;
+              } catch {
+                parsedConfig = null;
               }
             }
 
-            let parsedLock: any = null;
+            let parsedLock: ReturnType<typeof PackageManager.parseLockfile> | null = null;
             if (lockFile) {
               try {
                 parsedLock = PackageManager.parseLockfile(lockFile.content);
@@ -708,23 +728,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onShowToast?.('Created manifest.toml');
             };
 
-            const handleAddDep = (pkgName: string, constraint: string) => {
+            const handleAddDep = async (pkgName: string, constraint: string) => {
               if (!manifestFile) {
                 onShowToast?.('Initialize manifest.toml first');
                 return;
               }
-              const res = PackageManager.addDependency(manifestFile.content, pkgName, constraint);
-              if (!res.ok) {
-                const errMsg = res.result.diagnostics.map((d) => d.message).join('; ') || 'Resolution failed';
-                onShowToast?.(`Error adding ${pkgName}: ${errMsg}`);
-                return;
+              setPkgBusy(true);
+              try {
+                const res = await PackageManager.addDependencyAsync(
+                  manifestFile.content,
+                  pkgName.trim(),
+                  constraint.trim() || '^1.0.0',
+                  { cache: packageCache }
+                );
+                if (!res.ok) {
+                  const errors = res.diagnostics.map((d) => `[${d.code}] ${d.message}`);
+                  setVerifyStatus({ checked: true, ok: false, errors });
+                  onShowToast?.(`Error adding ${pkgName}: ${errors[0] || 'Resolution failed'}`);
+                  return;
+                }
+                if (onWriteFile) {
+                  onWriteFile('manifest.toml', res.toml);
+                  if (res.lock) onWriteFile('manifest.lock', res.lock);
+                }
+                setVerifyStatus(null);
+                await refreshPackageCacheList();
+                onShowToast?.(`Pinned ${pkgName} (${res.installed.length} pkg(s) cached)`);
+              } finally {
+                setPkgBusy(false);
               }
-              if (onWriteFile) {
-                onWriteFile('manifest.toml', res.toml);
-                if (res.lock) onWriteFile('manifest.lock', res.lock);
-              }
-              setVerifyStatus(null);
-              onShowToast?.(`Added dependency ${pkgName} ${constraint}`);
             };
 
             const handleRemoveDep = (pkgName: string) => {
@@ -743,15 +775,54 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onShowToast?.(`Removed dependency ${pkgName}`);
             };
 
-            const handleVerify = () => {
+            const handleInstallToCache = async (offline = false) => {
               if (!manifestFile) return;
-              const res = PackageManager.verifyPackage(manifestFile.content, lockFile?.content);
-              setVerifyStatus({ checked: true, ok: res.ok, errors: res.errors });
-              if (res.ok) {
-                onShowToast?.('Package & lockfile integrity verified');
-              } else {
-                onShowToast?.(`Verification issue: ${res.errors[0] || 'Unknown'}`);
+              setPkgBusy(true);
+              try {
+                const res = await PackageManager.installDependencies(
+                  manifestFile.content,
+                  lockFile?.content,
+                  { cache: packageCache, offline }
+                );
+                if (!res.ok) {
+                  const errors = res.diagnostics.map((d) => `[${d.code}] ${d.message}`);
+                  setVerifyStatus({ checked: true, ok: false, errors });
+                  onShowToast?.(errors[0] || 'Install failed');
+                  return;
+                }
+                if (onWriteFile && res.lock) {
+                  onWriteFile('manifest.lock', res.lock);
+                }
+                await refreshPackageCacheList();
+                setVerifyStatus({ checked: true, ok: true, errors: [] });
+                onShowToast?.(`Synced ${res.installed.length} package(s) to ${packageCache.backendName}`);
+              } finally {
+                setPkgBusy(false);
               }
+            };
+
+            const handleVerify = async () => {
+              if (!manifestFile) return;
+              setPkgBusy(true);
+              try {
+                const res = await PackageManager.verifyPackageDetailed(manifestFile.content, lockFile?.content, {
+                  cache: packageCache,
+                });
+                setVerifyStatus({ checked: true, ok: res.ok, errors: res.errors });
+                if (res.ok) {
+                  onShowToast?.(`Verified lockfile v${res.lockfileVersion || 1} & SHA-256 checksums`);
+                } else {
+                  onShowToast?.(`Verification issue: ${res.errors[0] || 'Unknown'}`);
+                }
+              } finally {
+                setPkgBusy(false);
+              }
+            };
+
+            const handleCleanCache = async () => {
+              const removed = await packageCache.clean();
+              await refreshPackageCacheList();
+              onShowToast?.(`Cleared ${removed} cached package(s)`);
             };
 
             const allStdModules = StdLibraryRegistry.getInstance().listModules();
@@ -761,6 +832,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             );
 
             const officialPackages = Object.keys(OFFICIAL_PACKAGE_REGISTRY);
+            const totalCachedBytes = cachedArtifacts.reduce((acc, a) => acc + a.byteLength, 0);
+            const dependencyTreeText = manifestFile
+              ? PackageManager.formatDependencyTree(manifestFile.content, lockFile?.content)
+              : '';
 
             return (
               <div className="flex-1 flex flex-col min-h-0 bg-[#181818]">
@@ -799,7 +874,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <div>
                           <div className="text-xs font-semibold text-[#ffffff]">No manifest.toml Found</div>
                           <p className="text-[10px] text-[#858585] mt-1 leading-relaxed">
-                            Initialize a package configuration to manage versioned dependencies, SemVer constraints, and capability permissions.
+                            Initialize a package configuration to manage versioned dependencies, GitHub commit pins, capability limits, and offline archives.
                           </p>
                         </div>
                         <button
@@ -814,7 +889,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <>
                         {/* Package Meta Header */}
                         <div className="p-2.5 rounded-lg bg-[#1f1f1f] border border-[#2d2d2d] space-y-2">
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-1">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <Package className="w-4 h-4 text-[#569cd6] shrink-0" />
                               <span className="font-semibold text-xs text-[#ffffff] truncate">
@@ -826,9 +901,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             </div>
                             <div className="flex items-center gap-1">
                               <button
-                                onClick={handleVerify}
-                                title="Verify package & lockfile integrity"
-                                className="p-1 rounded hover:bg-[#2a2a2a] text-[#858585] hover:text-[#4ec9b0] transition cursor-pointer"
+                                disabled={pkgBusy}
+                                onClick={() => void handleInstallToCache(false)}
+                                title="Install dependencies to persistent offline cache & update lockfile v2"
+                                className="p-1 rounded hover:bg-[#2a2a2a] text-[#858585] hover:text-[#569cd6] transition cursor-pointer disabled:opacity-50"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                disabled={pkgBusy}
+                                onClick={() => void handleVerify()}
+                                title="Verify capability policy & lockfile SHA-256 integrity"
+                                className="p-1 rounded hover:bg-[#2a2a2a] text-[#858585] hover:text-[#4ec9b0] transition cursor-pointer disabled:opacity-50"
                               >
                                 <ShieldCheck className="w-3.5 h-3.5" />
                               </button>
@@ -845,11 +929,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   title="Open manifest.lock"
                                   className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#252526] hover:bg-[#2d2d2d] text-[#ce9178] border border-[#2d2d2d] transition cursor-pointer"
                                 >
-                                  lock
+                                  v{parsedLock?.lockfileVersion || 1}
                                 </button>
                               )}
                             </div>
                           </div>
+
+                          {/* Root Capabilities Summary */}
+                          {parsedConfig && (
+                            <div className="flex flex-wrap items-center gap-1 text-[9px] font-mono text-[#858585]">
+                              <span>caps:</span>
+                              {(parsedConfig.capabilities || []).map((c) => (
+                                <span key={c} className="px-1 rounded bg-[#1e2a22] text-[#89d185] border border-[#2b4c33]">
+                                  +{c}
+                                </span>
+                              ))}
+                              {(parsedConfig.deniedCapabilities || []).map((c) => (
+                                <span key={c} className="px-1 rounded bg-[#2a1e1e] text-[#f48771] border border-[#4c2b2b]">
+                                  -{c}
+                                </span>
+                              ))}
+                            </div>
+                          )}
 
                           {/* Verification Banner */}
                           {verifyStatus && (
@@ -863,16 +964,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               {verifyStatus.ok ? (
                                 <>
                                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                                  <span>Integrity verified: all checksums match SHA-256 signatures.</span>
+                                  <span>Verified: lockfile &amp; archive SHA-256 digests match capability policy.</span>
                                 </>
                               ) : (
                                 <>
                                   <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                                   <div>
-                                    <div className="font-semibold">Integrity Check Failed:</div>
+                                    <div className="font-semibold">Package Verification Error:</div>
                                     <ul className="list-disc list-inside space-y-0.5 mt-0.5">
                                       {verifyStatus.errors.map((err, i) => (
-                                        <li key={i}>{err}</li>
+                                        <li key={i} className="break-words">{err}</li>
                                       ))}
                                     </ul>
                                   </div>
@@ -882,40 +983,62 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           )}
                         </div>
 
-                        {/* Declared Dependencies List */}
+                        {/* Declared Dependencies & Tree View */}
                         <div className="space-y-1.5">
                           <div className="text-[10px] font-semibold text-[#858585] uppercase flex items-center justify-between">
-                            <span>Declared Dependencies</span>
-                            <span className="text-[9px] font-mono text-[#858585]">
-                              {Object.keys(parsedConfig?.dependencies || {}).length} pkgs
-                            </span>
+                            <span>Dependencies ({Object.keys(parsedConfig?.dependencies || {}).length})</span>
+                            <button
+                              onClick={() => setShowDepTree((prev) => !prev)}
+                              className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#1f1f1f] hover:bg-[#252526] text-[#9cdcfe] border border-[#2d2d2d] cursor-pointer"
+                            >
+                              {showDepTree ? 'list view' : 'tree view'}
+                            </button>
                           </div>
 
-                          {Object.keys(parsedConfig?.dependencies || {}).length === 0 ? (
+                          {showDepTree ? (
+                            <pre className="p-2 rounded bg-[#141414] border border-[#2d2d2d] text-[10px] font-mono text-[#cccccc] overflow-x-auto leading-relaxed">
+                              {dependencyTreeText}
+                            </pre>
+                          ) : Object.keys(parsedConfig?.dependencies || {}).length === 0 ? (
                             <div className="p-2.5 rounded bg-[#1f1f1f] border border-[#2d2d2d] text-[10px] text-[#858585] text-center">
-                              No dependencies declared. Add packages below.
+                              No dependencies declared. Add official or GitHub packages below.
                             </div>
                           ) : (
                             Object.entries(parsedConfig?.dependencies || {}).map(([pkg, req]) => {
                               const locked = parsedLock?.packages?.[pkg];
+                              const reqCaps = locked?.requiredCapabilities || [];
                               return (
                                 <div
                                   key={pkg}
                                   className="p-2 rounded bg-[#1f1f1f] border border-[#2d2d2d] flex items-center justify-between gap-2"
                                 >
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
                                       <span className="font-semibold text-xs text-[#ffffff] truncate">{pkg}</span>
                                       <span className="text-[9px] font-mono px-1 rounded bg-[#252526] text-[#9cdcfe] border border-[#2d2d2d]">
                                         {String(req)}
                                       </span>
+                                      {reqCaps.length > 0 ? (
+                                        <span className="text-[9px] font-mono px-1 rounded bg-[#2a241e] text-[#dcdcaa] border border-[#4c3d2b]">
+                                          {reqCaps.join(', ')}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[9px] font-mono px-1 rounded bg-[#1e2a22] text-[#89d185] border border-[#2b4c33]">
+                                          pure
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="text-[9px] text-[#858585] flex items-center gap-1 mt-0.5 font-mono">
                                       {locked ? (
                                         <>
-                                          <span className="text-[#89d185]">v{locked.version} (locked)</span>
+                                          <span className="text-[#89d185]">v{locked.version}</span>
+                                          {locked.resolvedCommit && (
+                                            <span className="text-[#ce9178]" title={`Commit ${locked.resolvedCommit}`}>
+                                              @{locked.resolvedCommit.slice(0, 8)}
+                                            </span>
+                                          )}
                                           <span>•</span>
-                                          <span className="truncate max-w-[120px]" title={locked.integrity}>
+                                          <span className="truncate max-w-[115px]" title={locked.integrity}>
                                             {locked.integrity.slice(0, 15)}...
                                           </span>
                                         </>
@@ -940,23 +1063,35 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         {/* Quick-add Official Catalog */}
                         <div className="space-y-1.5">
                           <div className="text-[10px] font-semibold text-[#858585] uppercase">
-                            Official Registry Packages
+                            Official Registry Catalog
                           </div>
                           <div className="grid grid-cols-2 gap-1.5">
                             {officialPackages.map((pkg) => {
                               const isAdded = Boolean(parsedConfig?.dependencies?.[pkg]);
+                              const latest = OFFICIAL_PACKAGE_REGISTRY[pkg]?.[0];
+                              const pkgCaps = latest?.requiredCapabilities || [];
                               return (
                                 <button
                                   key={pkg}
-                                  disabled={isAdded}
-                                  onClick={() => handleAddDep(pkg, '^1.0.0')}
+                                  disabled={isAdded || pkgBusy}
+                                  onClick={() => void handleAddDep(pkg, `^${latest?.version || '1.0.0'}`)}
+                                  title={
+                                    pkgCaps.length > 0
+                                      ? `${pkg} requires capability: ${pkgCaps.join(', ')}`
+                                      : `${pkg} (pure)`
+                                  }
                                   className={`p-1.5 rounded text-left border transition text-[10px] flex items-center justify-between cursor-pointer ${
                                     isAdded
                                       ? 'bg-[#1a1a1a] border-[#252526] text-[#606060] cursor-not-allowed'
                                       : 'bg-[#1f1f1f] hover:bg-[#252526] border-[#2d2d2d] text-[#cccccc] hover:text-[#ffffff]'
                                   }`}
                                 >
-                                  <span className="font-mono truncate">{pkg}</span>
+                                  <div className="min-w-0">
+                                    <div className="font-mono truncate">{pkg}</div>
+                                    <div className="text-[8px] text-[#858585] font-mono">
+                                      {pkgCaps.length > 0 ? pkgCaps.join(',') : 'pure'}
+                                    </div>
+                                  </div>
                                   {isAdded ? (
                                     <Check className="w-3 h-3 text-[#89d185] shrink-0" />
                                   ) : (
@@ -968,34 +1103,64 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           </div>
                         </div>
 
-                        {/* Add Dependency Input Form */}
+                        {/* Add Registry or GitHub Commit-Pinned Dependency */}
                         <div className="p-2.5 rounded-lg bg-[#1f1f1f] border border-[#2d2d2d] space-y-2">
-                          <div className="text-[10px] font-semibold text-[#858585] uppercase">
-                            Add Custom Dependency
+                          <div className="text-[10px] font-semibold text-[#858585] uppercase flex items-center justify-between">
+                            <span>Add Registry or GitHub Spec</span>
+                            <span className="text-[9px] font-mono text-[#6e7681]">pinned only</span>
                           </div>
                           <div className="grid grid-cols-2 gap-1.5">
                             <input
                               type="text"
-                              placeholder="package-name"
+                              placeholder="pkg or github:org/repo@v1.0.0"
                               value={selectedCatalogPkg}
                               onChange={(e) => setSelectedCatalogPkg(e.target.value)}
-                              className="w-full bg-[#181818] border border-[#2d2d2d] rounded px-2 py-1 text-xs text-[#cccccc] focus:border-[#569cd6] focus:outline-none font-mono"
+                              className="w-full bg-[#181818] border border-[#2d2d2d] rounded px-2 py-1 text-[11px] text-[#cccccc] focus:border-[#569cd6] focus:outline-none font-mono"
                             />
                             <input
                               type="text"
-                              placeholder="^1.0.0"
+                              placeholder="^1.0.0 or tag/sha"
                               value={customConstraint}
                               onChange={(e) => setCustomConstraint(e.target.value)}
-                              className="w-full bg-[#181818] border border-[#2d2d2d] rounded px-2 py-1 text-xs text-[#cccccc] focus:border-[#569cd6] focus:outline-none font-mono"
+                              className="w-full bg-[#181818] border border-[#2d2d2d] rounded px-2 py-1 text-[11px] text-[#cccccc] focus:border-[#569cd6] focus:outline-none font-mono"
                             />
                           </div>
                           <button
-                            onClick={() => handleAddDep(selectedCatalogPkg, customConstraint)}
-                            className="w-full py-1 px-2.5 rounded bg-[#2d2d2d] hover:bg-[#383838] text-[#cccccc] hover:text-[#ffffff] font-medium text-xs transition cursor-pointer flex items-center justify-center gap-1.5 border border-[#3c3c3c]"
+                            disabled={pkgBusy}
+                            onClick={() => void handleAddDep(selectedCatalogPkg, customConstraint)}
+                            className="w-full py-1 px-2.5 rounded bg-[#2d2d2d] hover:bg-[#383838] text-[#cccccc] hover:text-[#ffffff] font-medium text-xs transition cursor-pointer flex items-center justify-center gap-1.5 border border-[#3c3c3c] disabled:opacity-50"
                           >
                             <Plus className="w-3.5 h-3.5 text-[#569cd6]" />
-                            <span>Add to Dependencies</span>
+                            <span>Resolve &amp; Pin Dependency</span>
                           </button>
+                        </div>
+
+                        {/* Persistent Offline Package Cache */}
+                        <div className="p-2.5 rounded-lg bg-[#1f1f1f] border border-[#2d2d2d] space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px]">
+                            <span className="font-semibold text-[#858585] uppercase">
+                              Offline Cache ({packageCache.backendName})
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => void handleInstallToCache(true)}
+                                title="Verify strictly using offline cached archives"
+                                className="px-1.5 py-0.5 rounded bg-[#252526] hover:bg-[#2d2d2d] text-[#9cdcfe] border border-[#2d2d2d] font-mono text-[9px] cursor-pointer"
+                              >
+                                offline check
+                              </button>
+                              <button
+                                onClick={() => void handleCleanCache()}
+                                title="Clear cached package archives"
+                                className="px-1.5 py-0.5 rounded bg-[#252526] hover:bg-[#2d2d2d] text-[#f48771] border border-[#2d2d2d] font-mono text-[9px] cursor-pointer"
+                              >
+                                clean
+                              </button>
+                            </div>
+                          </div>
+                          <div className="text-[10px] font-mono text-[#858585]">
+                            {cachedArtifacts.length} archive(s) • {(totalCachedBytes / 1024).toFixed(1)} KB verified SHA-256
+                          </div>
                         </div>
                       </>
                     )}

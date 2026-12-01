@@ -157,21 +157,26 @@ Security verifiers statically check:
   {
     id: 'web-framework',
     number: 6,
-    title: 'Declarative Web Framework & VDOM',
+    title: 'Web Framework, Polyglot Workspaces & Foreign Interop',
     category: 'Web',
-    summary: 'Keyed Virtual DOM reconciliation, fine-grained reactivity, SPA router, and forms.',
-    content: `The Manifest web application framework (manifest-core/src/web/manifest-web.ts) provides:
-- Keyed list reconciliation (diffAndPatch) preserving intact DOM elements.
-- Fine-grained signals (createState, computed) with CircularDependencyError protection.
-- Component lifecycle hooks (onMount, onDestroy) and automated listener cleanup.
-- SPA router with dynamic parameters (/users/:id) and route guards (canActivate).
-- Accessible form validation engine (required, minLength, pattern, numeric).`,
-    exampleCode: `// manifest-web.ts companion app (examples/web/commerce_dashboard_app.ts)
-module commerce_dashboard;
+    summary: 'Canonical manifest/web & manifest/json modules, polyglot HTML/Tailwind/TS/WASM workspaces, and 6-tier foreign interop.',
+    content: `Canonical Manifest Web apps compile through the authoritative Rust compiler using "manifest/web" and "manifest/json":
+- Safe DOM mounting: Programs emitting <!--MANIFEST_DOM:...--> mount into #manifest-root with sanitizeRenderedHtmlFragment() stripping active <script>, on*, and javascript: vectors.
+- Polyglot Web Projects: index.html workspaces seamlessly combine offline Tailwind utility CSS, TypeScript (transpiled via /api/web/transpile-ts), workspace .wasm modules, and <script type="application/manifest" src="..."> files.
+- 6-Tier Foreign Interop & Escape Hatches: browser-js, nodejs-pkg, native-ffi, wasm-module, http-rpc, and external-runtime require explicit EscapeHatchContract limits with inheritsManifestGuarantees: false.`,
+    exampleCode: `module polyglot_widget;
 requires console;
 
+import { WebRoute, resolve_web_route, render_manifest_mount_marker } from "manifest/web";
+import { json_field, json_object } from "manifest/json";
+
 fn main() -> i64 effects(console) {
-    console.print("Commerce overview ready");
+    let routes: Array<WebRoute> = [
+        WebRoute { path: "/", title: "Dashboard", view: "home" }
+    ];
+    let home: WebRoute = resolve_web_route(routes, "/");
+    let meta: str = json_object([json_field("route", home.path)]);
+    console.print(render_manifest_mount_marker(home.path, home.title, "<div>" + meta + "</div>"));
     return 0;
 }`,
     exampleTarget: 'web-js',
@@ -179,19 +184,26 @@ fn main() -> i64 effects(console) {
   {
     id: 'backend-http',
     number: 7,
-    title: 'Backend Programming & HTTP Server',
+    title: 'Backend HTTP Services & Capability-Gated Routes',
     category: 'Backend',
-    summary: 'ManifestHttpServer binding real OS sockets, JSON streaming, and middleware.',
-    content: `The backend framework (manifest-core/src/backend/manifest-server.ts) executes real HTTP services:
-- Binds real operating-system TCP sockets via Node http.
-- Parameter extraction (/api/users/:id) and query string parsing.
-- Streaming JSON request body parsing with 413 payload limit rejection.
-- Middleware chaining, CORS headers, 504 timeouts, and graceful shutdown.`,
-    exampleCode: `// Manifest Backend Server Definition
-requires [net];
-import { ManifestHttpServer } from "manifest-server";
+    summary: 'Canonical manifest/server handlers executed on Rust MVM via ManifestHttpServer, manifest serve, and /api/backend/run.',
+    content: `Backend services are written in canonical Manifest using "manifest/server" and "manifest/json", compiled to .mbc bytecode, and executed safely via Rust MVM:
+- CLI Serving: Run \`manifest serve src/main.manifest --port 4000 --allow console,net,crypto\` to bind a real OS HTTP server via ManifestHttpServer.
+- Host Policy Enforcement: Modules requiring 'net' or other host capabilities not granted by host policy fail deterministically with HTTP 403 CapabilityDenied.
+- Studio Bounded Execution: POST /api/backend/run tests backend handlers inside capability-bounded MVM runs without exposing server secrets or host filesystem access.`,
+    exampleCode: `module api_service;
+requires console, crypto;
+denies net;
 
-// Endpoints declare routes and handle requests`,
+import { res_ok, format_http_wire } from "manifest/server";
+import { json_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console, crypto) {
+    let digest: str = std::crypto::sha256("manifest-api");
+    let body: str = json_object([json_field("digest", digest)]);
+    console.print(format_http_wire(res_ok(body)));
+    return 0;
+}`,
     exampleTarget: 'mvm',
   },
   {
@@ -260,6 +272,25 @@ requires [crypto];
 fn main() -> str effects(crypto) {
     return crypto.hash(str.trim("  manifest  "));
 }`,
+    exampleTarget: 'mvm',
+  },
+  {
+    id: 'package-manager',
+    number: 11,
+    title: 'Package Manager, Lockfile v2 & Offline Cache',
+    category: 'Tooling',
+    summary: 'Expanded manifest.toml schema, GitHub commit-SHA pinning, capability conflict checks, archive validation, and offline cache.',
+    content: `Manifest manages dependencies declaratively through manifest.toml and manifest.lock (v2):
+- Reproducible Lockfile v2: Records SemVer versions, GitHub immutable 40-char commit SHAs, archive URLs, requiredCapabilities, and FIPS 180-4 SHA-256 checksums.
+- Capability Conflict Guard: Blocks packages requiring denied or undeclared host capabilities (E_PACKAGE_CAPABILITY_CONFLICT).
+- Untrusted Archive Security: Rejects path traversal (../), symlinks, and zip bombs before extracting; never executes post-install scripts.
+- Persistent Offline Cache: Stores verified archives in browser IndexedDB (Studio) or ~/.manifest/cache (CLI) with SHA-256 re-verification on every read.`,
+    exampleCode: `// CLI commands:
+// manifest package init my-service
+// manifest package add github:acme/widget@v1.2.0
+// manifest package install --offline
+// manifest package tree
+// manifest package verify --strict`,
     exampleTarget: 'mvm',
   },
 ];

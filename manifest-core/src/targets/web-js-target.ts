@@ -520,6 +520,8 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
     .title { font-size: 15px; font-weight: 600; color: #f4f4f5; }
     .meta { font-size: 12px; color: #a1a1aa; font-family: ui-monospace, monospace; }
     .section-label { font-size: 12px; color: #a1a1aa; margin-bottom: 8px; }
+    #manifest-root { margin-bottom: 16px; padding: 14px; background: #1f1f1f; border: 1px solid #2d2d2d; border-radius: 6px; display: none; }
+    #manifest-root.active { display: block; }
     pre { margin: 0 0 16px 0; padding: 14px; background: #1f1f1f; border: 1px solid #2d2d2d; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
     .ret { color: #38bdf8; }
     .err { color: #f87171; border-color: #7f1d1d; background: #261717; }
@@ -530,25 +532,52 @@ export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
     <div class="title">${escapeHtml(mir.moduleName)}</div>
     <div class="meta">Target: JavaScript / Web · Capabilities: ${escapeHtml(mir.requires.join(', ') || 'pure')}${!networkAllowed ? ' · Network Sandboxed' : ''}</div>
   </div>
+  <div id="manifest-root"></div>
   <div class="section-label">Standard Output</div>
   <pre id="stdout">(no console output)</pre>
   <div class="section-label">Return Value</div>
   <pre id="retval" class="ret">void</pre>
   <script>
+    function __m_sanitize_dom(rawHtml) {
+      return String(rawHtml)
+        .replace(/<\\s*(script|iframe|object|embed|meta|base)\\b[^>]*>[\\s\\S]*?<\\/\\s*\\1\\s*>/gi, '')
+        .replace(/<\\s*(script|iframe|object|embed|meta|base)\\b[^>]*\\/?>/gi, '')
+        .replace(/\\s+on[a-z]+\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]+)/gi, '')
+        .replace(/\\b(href|src|action)\\s*=\\s*(["'])\\s*(?:javascript|vbscript):[\\s\\S]*?\\2/gi, '$1=$2#$2');
+    }
+    function __m_try_mount_dom(text) {
+      if (typeof text !== 'string') return false;
+      const idx = text.indexOf('<!--MANIFEST_DOM:');
+      if (idx === -1) return false;
+      const endIdx = text.indexOf('-->', idx + 17);
+      if (endIdx === -1) return false;
+      const bodyHtml = text.slice(endIdx + 3);
+      const root = document.getElementById('manifest-root');
+      if (!root) return false;
+      const safe = __m_sanitize_dom(bodyHtml);
+      const doc = new DOMParser().parseFromString(safe, 'text/html');
+      const frag = document.createDocumentFragment();
+      while (doc.body.firstChild) frag.appendChild(doc.body.firstChild);
+      root.replaceChildren(frag);
+      root.classList.add('active');
+      return true;
+    }
     window.addEventListener('error', (e) => {
-      window.parent.postMessage({ type: 'CONSOLE_ERROR', args: [e.message] }, '*');
+      window.parent.postMessage({ __manifestBridge: true, type: 'preview-console', level: 'error', payload: String(e.message) }, '*');
     });
     try {
       ${escapedCode}
       const res = __runManifestModule();
+      const domCandidate = res.stdout.find((s) => typeof s === 'string' && s.includes('<!--MANIFEST_DOM:')) || res.returnValue;
+      __m_try_mount_dom(domCandidate);
       document.getElementById('stdout').textContent = res.stdout.length ? res.stdout.join('\\n') : '(no console output)';
       document.getElementById('retval').textContent = res.returnValue;
-      window.parent.postMessage({ type: 'STATE_UPDATE', state: { returnValue: res.returnValue, stdoutLines: res.stdout.length, target: 'web-js' } }, '*');
+      window.parent.postMessage({ __manifestBridge: true, type: 'manifest-state', payload: { returnValue: res.returnValue, stdoutLines: res.stdout.length, target: 'web-js' } }, '*');
     } catch (err) {
       const outEl = document.getElementById('retval');
       outEl.className = 'err';
       outEl.textContent = err && err.message ? err.message : String(err);
-      console.error(err && err.message ? err.message : String(err));
+      window.parent.postMessage({ __manifestBridge: true, type: 'preview-console', level: 'error', payload: err && err.message ? err.message : String(err) }, '*');
     }
   </script>
 </body>

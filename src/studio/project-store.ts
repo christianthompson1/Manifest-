@@ -967,6 +967,163 @@ This workspace contains a real compiled WebAssembly binary (\`module.wasm\`).
       },
     ],
   },
+  {
+    id: 'stage10-polyglot-web',
+    name: 'Polyglot Web App (Manifest + HTML + Tailwind + TS)',
+    description: 'Combined HTML, Tailwind CSS utilities, TypeScript helper, and canonical Manifest (manifest/web + manifest/json) executing in sandboxed preview.',
+    kind: 'web',
+    files: [
+      {
+        id: 's10-poly-toml',
+        name: 'manifest.toml',
+        path: 'manifest.toml',
+        language: 'toml',
+        content: `[package]
+name = "polyglot-web-app"
+version = "1.0.0"
+entry = "index.html"
+profile = "professional"
+target = "web-js"
+`,
+      },
+      {
+        id: 's10-poly-html',
+        name: 'index.html',
+        path: 'index.html',
+        language: 'html',
+        content: `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Manifest Polyglot Web App</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="bg-slate-900 text-slate-100 p-6 font-sans">
+  <main class="max-w-xl mx-auto space-y-4">
+    <h1 class="text-2xl font-bold text-white">Manifest Polyglot Workspace</h1>
+    <p class="text-sm text-slate-400">Compiled Manifest UI fragment + TypeScript controller + offline Tailwind utilities.</p>
+    <div id="manifest-root" class="p-4 rounded border border-slate-700 bg-slate-800"></div>
+    <div id="ts-badge" class="text-xs font-mono text-emerald-400"></div>
+  </main>
+  <script type="application/manifest" src="src/app.manifest"></script>
+  <script src="src/app.ts"></script>
+</body>
+</html>
+`,
+      },
+      {
+        id: 's10-poly-css',
+        name: 'styles.css',
+        path: 'styles.css',
+        language: 'css',
+        content: `.badge {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #1e293b;
+  border: 1px solid #334155;
+  font-size: 12px;
+}
+`,
+      },
+      {
+        id: 's10-poly-manifest',
+        name: 'app.manifest',
+        path: 'src/app.manifest',
+        language: 'manifest',
+        content: `module polyglot_web_handler;
+
+requires console;
+
+import { WebRoute, resolve_web_route, render_manifest_mount_marker } from "manifest/web";
+import { json_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console) {
+    let routes: Array<WebRoute> = [
+        WebRoute { path: "/", title: "Dashboard", view: "dashboard-view" },
+        WebRoute { path: "/health", title: "Health", view: "health-view" }
+    ];
+    let home: WebRoute = resolve_web_route(routes, "/");
+    let payload: str = json_object([
+        json_field("route", home.path),
+        json_field("title", home.title)
+    ]);
+    console.print(render_manifest_mount_marker(home.path, home.title, "<div class='badge'>Mounted from canonical Manifest: " + payload + "</div>"));
+    return 0;
+}
+`,
+      },
+      {
+        id: 's10-poly-ts',
+        name: 'app.ts',
+        path: 'src/app.ts',
+        language: 'typescript',
+        content: `interface RuntimeNotice {
+  engine: string;
+  mode: string;
+}
+
+const notice: RuntimeNotice = {
+  engine: 'TypeScript -> ESM',
+  mode: 'Polyglot Preview',
+};
+
+const el = document.getElementById('ts-badge');
+if (el) {
+  el.textContent = \`Controller active: \${notice.engine} (\${notice.mode})\`;
+}
+`,
+      },
+    ],
+  },
+  {
+    id: 'stage10-backend-service',
+    name: 'Backend HTTP Service (Manifest Server + JSON)',
+    description: 'Canonical v1.0 backend route handler importing manifest/server and manifest/json, runnable via `manifest serve` and `/api/backend/run`.',
+    kind: 'manifest',
+    syntaxProfile: 'professional',
+    compilerTarget: 'mvm',
+    files: [
+      {
+        id: 's10-srv-toml',
+        name: 'manifest.toml',
+        path: 'manifest.toml',
+        language: 'toml',
+        content: `[package]
+name = "manifest-api-service"
+version = "1.0.0"
+entry = "src/main.manifest"
+profile = "professional"
+target = "mvm"
+`,
+      },
+      {
+        id: 's10-srv-main',
+        name: 'main.manifest',
+        path: 'src/main.manifest',
+        language: 'manifest',
+        content: `module backend_api_service;
+
+requires console, crypto;
+denies net;
+
+import { res_ok, format_http_wire } from "manifest/server";
+import { json_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console, crypto) {
+    let digest: str = std::crypto::sha256("manifest-service-v1");
+    let body: str = json_object([
+        json_field("service", "manifest-api-service"),
+        json_field("digest", digest)
+    ]);
+    console.print(format_http_wire(res_ok(body)));
+    return 0;
+}
+`,
+      },
+    ],
+  },
 ];
 
 export function createBlankProject(): ManifestProject {

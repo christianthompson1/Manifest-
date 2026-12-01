@@ -1,0 +1,12 @@
+module denied_network_service;
+
+requires console, net;
+
+import { res_ok, format_http_wire } from "manifest/server";
+import { json_ok } from "manifest/json";
+
+fn main() -> i64 effects(console) {
+    // Requires 'net': succeeds ONLY when host explicitly grants 'net', otherwise returns HTTP 403 CapabilityDenied
+    console.print(format_http_wire(res_ok(json_ok("network permitted"))));
+    return 0;
+}

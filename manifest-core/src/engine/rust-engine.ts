@@ -3,6 +3,7 @@ import { OptimizationPassStats } from '../ir/ir-optimizer.ts';
 import { MIRExpr, MIRMatchArm, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
 import { CapabilityAuditReport } from '../semantics/capability-analyzer.ts';
 import { SemanticDiagnostic } from '../semantics/types.ts';
+import { BUILTIN_FRAMEWORK_FILES } from '../framework/manifest-framework-modules.ts';
 import {
   getCompilerWasmExports,
   getRustMvmEngineInfo,
@@ -343,8 +344,16 @@ function buildCompilerRequestBytes(source: string, options: RustEngineCompileOpt
   if (options.profile === 'beginner' || options.profile === 'professional') {
     payload.profile = options.profile;
   }
-  if (options.files && Object.keys(options.files).length > 0) {
-    payload.files = options.files;
+  const needsFrameworkModules =
+    source.includes('manifest/') ||
+    (options.files && Object.values(options.files).some((v) => typeof v === 'string' && v.includes('manifest/')));
+
+  const mergedFiles: Record<string, string> = {
+    ...(needsFrameworkModules ? BUILTIN_FRAMEWORK_FILES : {}),
+    ...(options.files || {}),
+  };
+  if (Object.keys(mergedFiles).length > 0) {
+    payload.files = mergedFiles;
   }
   return textEncoder.encode(JSON.stringify(payload));
 }

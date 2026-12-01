@@ -1,0 +1,17 @@
+module frontend_backend_contract;
+
+requires console;
+
+import { res_ok, format_http_wire } from "manifest/server";
+import { json_field, json_int_field, json_bool_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console) {
+    let contract_json: str = json_object([
+        json_field("endpoint", "/api/v1/profile"),
+        json_field("method", "POST"),
+        json_int_field("schemaVersion", 1),
+        json_bool_field("requiresAuth", true)
+    ]);
+    console.print(format_http_wire(res_ok(contract_json)));
+    return 0;
+}

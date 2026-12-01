@@ -9,7 +9,7 @@
  * - Split Panes, Bottom Status Bar, and Mobile Touch Layout
  */
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, Suspense } from 'react';
 import {
   Play,
   Hammer,
@@ -69,14 +69,14 @@ import { PreviewPanel } from './preview/PreviewPanel.tsx';
 import { ConsolePanel } from './console/ConsolePanel.tsx';
 import { ProblemsPanel } from './problems/ProblemsPanel.tsx';
 import { TerminalPanel } from './terminal/TerminalPanel.tsx';
-import { TestbenchModal } from './testbench/TestbenchModal.tsx';
-import { WelcomeScreen } from './welcome/WelcomeScreen.tsx';
-import { ProjectMenuModal } from './modals/ProjectMenuModal.tsx';
-import { GitHubImportModal } from './modals/GitHubImportModal.tsx';
-import { ProjectSettingsModal } from './modals/ProjectSettingsModal.tsx';
-import { MainnetWarningModal } from './modals/MainnetWarningModal.tsx';
-import { TestRunnerModal } from './modals/TestRunnerModal.tsx';
-import { SolanaDeployModal } from './modals/SolanaDeployModal.tsx';
+const TestbenchModal = React.lazy(() => import('./testbench/TestbenchModal.tsx').then((m) => ({ default: m.TestbenchModal })));
+const WelcomeScreen = React.lazy(() => import('./welcome/WelcomeScreen.tsx').then((m) => ({ default: m.WelcomeScreen })));
+const ProjectMenuModal = React.lazy(() => import('./modals/ProjectMenuModal.tsx').then((m) => ({ default: m.ProjectMenuModal })));
+const GitHubImportModal = React.lazy(() => import('./modals/GitHubImportModal.tsx').then((m) => ({ default: m.GitHubImportModal })));
+const ProjectSettingsModal = React.lazy(() => import('./modals/ProjectSettingsModal.tsx').then((m) => ({ default: m.ProjectSettingsModal })));
+const MainnetWarningModal = React.lazy(() => import('./modals/MainnetWarningModal.tsx').then((m) => ({ default: m.MainnetWarningModal })));
+const TestRunnerModal = React.lazy(() => import('./modals/TestRunnerModal.tsx').then((m) => ({ default: m.TestRunnerModal })));
+const SolanaDeployModal = React.lazy(() => import('./modals/SolanaDeployModal.tsx').then((m) => ({ default: m.SolanaDeployModal })));
 import { SolanaWalletService, WalletState } from './services/solana-wallet.ts';
 import { detectLanguage } from './editor/language-support.ts';
 import { Coins, ShieldCheck, Wand2 } from 'lucide-react';
@@ -1597,6 +1597,8 @@ export function Studio() {
               onClose={() => setIsPreviewOpen(false)}
               onOutputMessage={(msg) => addConsoleEntry(msg, 'output')}
               onClearConsole={() => setConsoleEntries([])}
+              activeFilePath={activeFile.path}
+              activeFileLanguage={activeFile.language}
             />
           </div>
         )}
@@ -2115,99 +2117,109 @@ export function Studio() {
         </div>
       )}
 
-      {/* 6. Developer Tools & Compiler Testbench Modal */}
-      <TestbenchModal
-        isOpen={isTestbenchOpen}
-        onClose={() => setIsTestbenchOpen(false)}
-        currentCode={mainManifestFile.content}
-      />
+      <Suspense fallback={null}>
+        {isTestbenchOpen && (
+          <TestbenchModal
+            isOpen={isTestbenchOpen}
+            onClose={() => setIsTestbenchOpen(false)}
+            currentCode={mainManifestFile.content}
+          />
+        )}
 
-      {/* 7. Welcome & Project Launch Screen */}
-      <WelcomeScreen
-        isOpen={isWelcomeOpen}
-        onClose={() => {
-          setIsWelcomeOpen(false);
-          localStorage.setItem('manifest_studio_seen_welcome_v02', 'true');
-        }}
-        onOpenTemplate={(tplId, customName) => {
-          const newProj = createDefaultProject(tplId);
-          if (customName) newProj.name = customName;
-          setIsWelcomeOpen(false);
-          localStorage.setItem('manifest_studio_seen_welcome_v02', 'true');
-          activateWorkspaceProject(newProj, `Loaded ${newProj.name}`);
-        }}
-        onImportProject={(importedProj) => {
-          setIsWelcomeOpen(false);
-          localStorage.setItem('manifest_studio_seen_welcome_v02', 'true');
-          activateWorkspaceProject(importedProj, `Imported ${importedProj.name}`);
-        }}
-        onOpenTestbench={() => setIsTestbenchOpen(true)}
-      />
+        {isWelcomeOpen && (
+          <WelcomeScreen
+            isOpen={isWelcomeOpen}
+            onClose={() => {
+              setIsWelcomeOpen(false);
+              localStorage.setItem('manifest_studio_seen_welcome_v02', 'true');
+            }}
+            onOpenTemplate={(tplId, customName) => {
+              const newProj = createDefaultProject(tplId);
+              if (customName) newProj.name = customName;
+              setIsWelcomeOpen(false);
+              localStorage.setItem('manifest_studio_seen_welcome_v02', 'true');
+              activateWorkspaceProject(newProj, `Loaded ${newProj.name}`);
+            }}
+            onImportProject={(importedProj) => {
+              setIsWelcomeOpen(false);
+              localStorage.setItem('manifest_studio_seen_welcome_v02', 'true');
+              activateWorkspaceProject(importedProj, `Imported ${importedProj.name}`);
+            }}
+            onOpenTestbench={() => setIsTestbenchOpen(true)}
+          />
+        )}
 
-      {/* 8. Project Menu Modal */}
-      <ProjectMenuModal
-        isOpen={isProjectMenuOpen}
-        onClose={() => setIsProjectMenuOpen(false)}
-        project={project}
-        onUpdateProject={(newProj) => {
-          activateWorkspaceProject(newProj, `Opened ${newProj.name}`);
-        }}
-        onShowToast={showToast}
-        onSelectTemplate={(tplId) => {
-          handleSelectTemplate(tplId);
-        }}
-      />
+        {isProjectMenuOpen && (
+          <ProjectMenuModal
+            isOpen={isProjectMenuOpen}
+            onClose={() => setIsProjectMenuOpen(false)}
+            project={project}
+            onUpdateProject={(newProj) => {
+              activateWorkspaceProject(newProj, `Opened ${newProj.name}`);
+            }}
+            onShowToast={showToast}
+            onSelectTemplate={(tplId) => {
+              handleSelectTemplate(tplId);
+            }}
+          />
+        )}
 
-      {/* 9. GitHub Import Modal */}
-      <GitHubImportModal
-        isOpen={isGitHubImportOpen}
-        onClose={() => setIsGitHubImportOpen(false)}
-        onImportProject={(importedProj) => {
-          activateWorkspaceProject(importedProj, `Imported ${importedProj.name}`);
-        }}
-        onShowToast={showToast}
-      />
+        {isGitHubImportOpen && (
+          <GitHubImportModal
+            isOpen={isGitHubImportOpen}
+            onClose={() => setIsGitHubImportOpen(false)}
+            onImportProject={(importedProj) => {
+              activateWorkspaceProject(importedProj, `Imported ${importedProj.name}`);
+            }}
+            onShowToast={showToast}
+          />
+        )}
 
-      {/* 10. Studio Settings Modal */}
-      <ProjectSettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        project={project}
-        settings={settings}
-        onUpdateProject={setProject}
-        onUpdateSettings={setSettings}
-        onShowToast={showToast}
-        onOpenMainnetWarning={() => {
-          setMainnetActionType('switch_network');
-          setIsMainnetWarningOpen(true);
-        }}
-      />
+        {isSettingsOpen && (
+          <ProjectSettingsModal
+            isOpen={isSettingsOpen}
+            onClose={() => setIsSettingsOpen(false)}
+            project={project}
+            settings={settings}
+            onUpdateProject={setProject}
+            onUpdateSettings={setSettings}
+            onShowToast={showToast}
+            onOpenMainnetWarning={() => {
+              setMainnetActionType('switch_network');
+              setIsMainnetWarningOpen(true);
+            }}
+          />
+        )}
 
-      {/* 11. Mainnet Warning Modal */}
-      <MainnetWarningModal
-        isOpen={isMainnetWarningOpen}
-        onClose={() => setIsMainnetWarningOpen(false)}
-        onConfirm={() => {
-          walletService.setNetwork('mainnet');
-          showToast('Switched to Solana Mainnet-Beta');
-        }}
-      />
+        {isMainnetWarningOpen && (
+          <MainnetWarningModal
+            isOpen={isMainnetWarningOpen}
+            onClose={() => setIsMainnetWarningOpen(false)}
+            onConfirm={() => {
+              walletService.setNetwork('mainnet');
+              showToast('Switched to Solana Mainnet-Beta');
+            }}
+          />
+        )}
 
-      {/* 12. Test Runner Modal */}
-      <TestRunnerModal
-        isOpen={isTestRunnerOpen}
-        onClose={() => setIsTestRunnerOpen(false)}
-        currentSource={mainManifestFile.content}
-        onShowToast={showToast}
-      />
+        {isTestRunnerOpen && (
+          <TestRunnerModal
+            isOpen={isTestRunnerOpen}
+            onClose={() => setIsTestRunnerOpen(false)}
+            currentSource={mainManifestFile.content}
+            onShowToast={showToast}
+          />
+        )}
 
-      {/* 13. Solana Deploy & Transaction Modal */}
-      <SolanaDeployModal
-        isOpen={isSolanaDeployOpen}
-        onClose={() => setIsSolanaDeployOpen(false)}
-        programSource={mainManifestFile.content}
-        onShowToast={showToast}
-      />
+        {isSolanaDeployOpen && (
+          <SolanaDeployModal
+            isOpen={isSolanaDeployOpen}
+            onClose={() => setIsSolanaDeployOpen(false)}
+            programSource={mainManifestFile.content}
+            onShowToast={showToast}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

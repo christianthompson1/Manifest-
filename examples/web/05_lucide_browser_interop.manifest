@@ -1,0 +1,18 @@
+module lucide_browser_interop;
+
+requires console;
+provides [browser_ui_adapter];
+
+import { element_with_class, render_manifest_mount_marker } from "manifest/web";
+import { json_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console) {
+    // Interops with host adapter `lucide-icons` declared in foreign-interop.ts (`browser-js` tier)
+    let adapter_meta: str = json_object([
+        json_field("interopTier", "browser-js"),
+        json_field("library", "lucide-icons")
+    ]);
+    let badge: str = element_with_class("span", "inline-flex items-center gap-1 text-sky-400", "Lucide Interop Adapter Ready: " + adapter_meta);
+    console.print(render_manifest_mount_marker("/", "Lucide Browser Interop", badge));
+    return 0;
+}

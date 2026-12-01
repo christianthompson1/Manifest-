@@ -5,6 +5,12 @@
  * allowing Manifest applications to orchestrate third-party libraries.
  */
 
+import {
+  AUTHORITATIVE_FOREIGN_INTEGRATIONS,
+  ForeignIntegrationCategory,
+  ForeignIntegrationDescriptor,
+} from '../interop/foreign-interop.ts';
+
 export interface LibraryCapability {
   id: string;
   name: string;
@@ -24,16 +30,18 @@ export type PermissionKind =
 export interface LibraryManifest {
   name: string;
   version: string;
+  category: ForeignIntegrationCategory;
   description: string;
   capabilities: string[];
   requiredPermissions: PermissionKind[];
   offlineSupported: boolean;
   npmPackage?: string;
   crateName?: string;
+  interopDescriptorId?: string;
 }
 
 /**
- * Section 10: Canonical LibraryAdapter Abstraction
+ * Canonical LibraryAdapter Abstraction (Browser DOM & SVG Host Adapter)
  */
 export interface LibraryAdapter {
   readonly id: string;
@@ -53,14 +61,11 @@ export interface AnimateConfig {
   ease?: string;
 }
 
-/**
- * Section 10: First Real End-to-End Adapter: Lucide Icons
- */
 export class LucideLibraryAdapter implements LibraryAdapter {
   public readonly id = 'lucide';
   public readonly version = '0.546.0';
   public readonly permissions: PermissionKind[] = [];
-  public readonly manifestSyntax = 'ICON "name" [SIZE n] [COLOR "#hex"]';
+  public readonly manifestSyntax = 'manifest/web host SVG icon interop';
 
   private static readonly ICONS: Record<string, string> = {
     home: '<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
@@ -129,20 +134,22 @@ export class LibraryRegistry {
   }
 
   private registerDefaultLibraries() {
-    // 1. Framer Motion Adapter
+    // 1. Browser JS Animation Adapter (motion / framer-motion)
     this.registerLibrary({
-      name: 'framer-motion',
+      name: 'motion',
       version: '12.0.0',
-      description: 'Production-ready animations and gesture orchestration for Manifest UI',
-      capabilities: ['animation', 'transitions', 'gestures'],
+      category: 'browser-js',
+      description: 'Browser-sandboxed DOM transitions and animations for web preview components',
+      capabilities: ['animation', 'transitions', 'ui'],
       requiredPermissions: [],
       offlineSupported: true,
       npmPackage: 'motion',
+      interopDescriptorId: 'browser-js-lucide',
     }, {
-      id: 'framer-motion',
+      id: 'motion',
       version: '12.0.0',
       permissions: [],
-      manifestSyntax: 'ANIMATE [INITIAL ...] [TO ...] [DURATION n]',
+      manifestSyntax: 'Browser JS web interop transition helper',
       compilerTransform: () => '',
       runtimeIntegration: () => {},
       applyAnimation: (element: HTMLElement, config: AnimateConfig) => {
@@ -161,27 +168,56 @@ export class LibraryRegistry {
       },
     });
 
-    // 2. Lucide Icons End-to-End Real Adapter (Section 10)
+    // 2. Lucide Icons Real Browser JS Adapter
     const lucideAdapter = new LucideLibraryAdapter();
     this.registerLibrary({
       name: 'lucide',
       version: lucideAdapter.version,
-      description: 'Clean, consistent SVG icons directly in Manifest UI without hand-crafted SVG markup',
+      category: 'browser-js',
+      description: 'Offline-capable SVG icon host adapter for Manifest web applications',
       capabilities: ['icons', 'svg', 'ui'],
       requiredPermissions: [],
       offlineSupported: true,
       npmPackage: 'lucide-react',
+      interopDescriptorId: 'browser-js-lucide',
     }, lucideAdapter);
 
-    // 3. Solana Web3 Adapter
+    // 3. Tailwind CSS Utility Integration
+    this.registerLibrary({
+      name: 'tailwindcss',
+      version: '4.1.14',
+      category: 'browser-js',
+      description: 'Tailwind CSS utility classes and stylesheets for HTML/CSS/Manifest web projects',
+      capabilities: ['styling', 'ui'],
+      requiredPermissions: [],
+      offlineSupported: true,
+      npmPackage: 'tailwindcss',
+      interopDescriptorId: 'browser-js-tailwind',
+    });
+
+    // 4. External WebAssembly Module Host Interop
+    this.registerLibrary({
+      name: 'wasm-module-host',
+      version: '1.0.0',
+      category: 'wasm-module',
+      description: 'Bounded WebAssembly.instantiate host boundary for external .wasm modules',
+      capabilities: ['wasm', 'compute'],
+      requiredPermissions: [],
+      offlineSupported: true,
+      interopDescriptorId: 'wasm-host-module',
+    });
+
+    // 5. Solana HTTP / JSON-RPC Service Boundary
     this.registerLibrary({
       name: 'solana-web3',
       version: '1.95.0',
-      description: 'Solana blockchain interaction, RPC queries, transaction creation and wallet connection',
-      capabilities: ['blockchain', 'solana', 'transactions', 'rpc', 'wallet', 'network'],
+      category: 'http-rpc',
+      description: 'Solana blockchain HTTP/JSON-RPC boundary via capability-checked server proxy',
+      capabilities: ['blockchain', 'solana', 'rpc', 'wallet', 'network'],
       requiredPermissions: ['network', 'wallet'],
       offlineSupported: false,
       npmPackage: '@solana/web3.js',
+      interopDescriptorId: 'http-rpc-solana',
     });
   }
 
@@ -193,11 +229,13 @@ export class LibraryRegistry {
   }
 
   public getLibrary(name: string): LibraryManifest | undefined {
-    return this.libraries.get(name.toLowerCase());
+    const key = name.toLowerCase();
+    return this.libraries.get(key) || (key === 'framer-motion' ? this.libraries.get('motion') : undefined);
   }
 
   public getAdapter(name: string): LibraryAdapter | undefined {
-    return this.adapters.get(name.toLowerCase());
+    const key = name.toLowerCase();
+    return this.adapters.get(key) || (key === 'framer-motion' ? this.adapters.get('motion') : undefined);
   }
 
   public getAllLibraries(): LibraryManifest[] {
@@ -206,6 +244,10 @@ export class LibraryRegistry {
 
   public listLibraries(): LibraryManifest[] {
     return this.getAllLibraries();
+  }
+
+  public listForeignIntegrationDescriptors(): readonly ForeignIntegrationDescriptor[] {
+    return AUTHORITATIVE_FOREIGN_INTEGRATIONS;
   }
 
   public validateManifestLibraries(

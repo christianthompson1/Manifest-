@@ -29,6 +29,10 @@
 
 import * as http from 'http';
 import * as url from 'url';
+import { compileManifestV1 } from '../pipeline.ts';
+import { executeMbcInRustVm } from '../vm/mvm-runner.ts';
+import { capabilityCovers } from '../runtime/host-providers.ts';
+import { decodeMbcContainer } from '../bytecode/mbc-reader.ts';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS' | 'HEAD';
 
@@ -148,6 +152,47 @@ export class ManifestHttpServer {
 
   public delete(pattern: string, handler: RouteHandler): this {
     return this.route('DELETE', pattern, handler);
+  }
+
+  /**
+   * Registers a live HTTP route backed by a compiled canonical Manifest (.manifest) program
+   * executed safely via Rust MVM with capability policy checks.
+   */
+  public registerCompiledManifestRoute(
+    method: HttpMethod,
+    pattern: string,
+    manifestSource: string,
+    options: {
+      files?: Record<string, string>;
+      allowedCapabilities?: string[];
+      maxSteps?: number;
+    } = {}
+  ): this {
+    return this.route(method, pattern, async (req) => {
+      const result = await executeManifestBackendRequest(manifestSource, req, {
+        files: options.files,
+        allowedCapabilities: options.allowedCapabilities ?? this.config.grantedCapabilities,
+        maxSteps: options.maxSteps,
+      });
+      if (!result.ok) {
+        return {
+          status: result.status || 500,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            error: result.error || 'Manifest backend handler execution failed',
+            diagnostics: result.diagnostics,
+          }),
+        };
+      }
+      return {
+        status: result.status,
+        headers: {
+          'Content-Type': result.contentType,
+          ...result.headers,
+        },
+        body: result.body,
+      };
+    });
   }
 
   public async start(): Promise<{ port: number; host: string }> {
@@ -375,6 +420,10 @@ export class ManifestHttpServer {
         continue;
       }
 
+      if (entry.pattern === '*' || entry.pattern === '/*') {
+        return { entry, params: { wildcard: pathname } };
+      }
+
       // Root path '/' has 0 segments when filtered
       if (entry.segments.length === 0 && actualSegments.length === 0) {
         return { entry, params: {} };
@@ -390,6 +439,10 @@ export class ManifestHttpServer {
       for (let i = 0; i < entry.segments.length; i++) {
         const seg = entry.segments[i];
         const actual = actualSegments[i];
+        if (seg === '*') {
+          params.wildcard = actualSegments.slice(i).join('/');
+          return { entry, params };
+        }
         if (seg.startsWith(':')) {
           params[seg.slice(1)] = decodeURIComponent(actual);
         } else if (seg !== actual) {
@@ -457,3 +510,219 @@ export class UnavailableDatabaseAdapter implements DatabaseDriver {
 
   public async disconnect(): Promise<void> {}
 }
+
+// ----------------------------------------------------------------------------
+// Compiled Manifest Backend Handler Adapter (`manifest/server` -> Rust MVM)
+// ----------------------------------------------------------------------------
+export interface ParsedManifestHttpResponse {
+  status: number;
+  contentType: string;
+  body: string;
+  raw: string;
+}
+
+export function parseManifestHttpWireResponse(raw: string): ParsedManifestHttpResponse {
+  const prefix = '__MANIFEST_HTTP_RESPONSE__[';
+  if (typeof raw === 'string' && raw.startsWith(prefix)) {
+    const closeIdx = raw.indexOf(']', prefix.length);
+    if (closeIdx !== -1) {
+      const headerSpec = raw.slice(prefix.length, closeIdx);
+      const body = raw.slice(closeIdx + 1);
+      let status = 200;
+      let contentType = 'application/json; charset=utf-8';
+      for (const part of headerSpec.split('|')) {
+        const eqIdx = part.indexOf('=');
+        if (eqIdx === -1) continue;
+        const k = part.slice(0, eqIdx).trim();
+        const v = part.slice(eqIdx + 1).trim();
+        if (k === 'status') {
+          const parsed = parseInt(v, 10);
+          if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 599) status = parsed;
+        } else if (k === 'content_type' && v) {
+          contentType = v;
+        }
+      }
+      return { status, contentType, body, raw };
+    }
+  }
+
+  const trimmed = String(raw || '').trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return {
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      body: trimmed,
+      raw,
+    };
+  }
+  return {
+    status: 200,
+    contentType: 'text/plain; charset=utf-8',
+    body: raw,
+    raw,
+  };
+}
+
+export interface ManifestBackendExecutionOptions {
+  files?: Record<string, string>;
+  allowedCapabilities?: string[];
+  maxSteps?: number;
+  entryFile?: string;
+}
+
+export interface ManifestBackendExecutionResult {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  headers: Record<string, string>;
+  body: string;
+  stdout: string[];
+  returnValue: string;
+  steps: number;
+  durationMs: number;
+  grantedCapabilities: string[];
+  diagnostics: Array<{ code?: string; message: string; line: number; severity: string }>;
+  error?: string;
+}
+
+export async function executeManifestBackendRequest(
+  source: string,
+  req: Partial<HttpRequest> = {},
+  options: ManifestBackendExecutionOptions = {}
+): Promise<ManifestBackendExecutionResult> {
+  const start = Date.now();
+  const build = await compileManifestV1(source, {
+    target: 'mvm',
+    entryFile: options.entryFile || 'server.manifest',
+    files: options.files,
+    optimize: true,
+  });
+
+  if (!build.success || !build.mbcBytes) {
+    const firstErr = build.diagnostics.find((d) => d.severity === 'error');
+    return {
+      ok: false,
+      status: 400,
+      contentType: 'application/json; charset=utf-8',
+      headers: {},
+      body: JSON.stringify({ error: firstErr?.message || 'Compilation failed', diagnostics: build.diagnostics }),
+      stdout: [],
+      returnValue: 'void',
+      steps: 0,
+      durationMs: Date.now() - start,
+      grantedCapabilities: [],
+      diagnostics: build.diagnostics.map((d) => ({
+        code: d.code,
+        message: d.message,
+        line: d.line,
+        severity: d.severity,
+      })),
+      error: firstErr ? `${firstErr.code}: ${firstErr.message}` : 'Compilation failed',
+    };
+  }
+
+  const decoded = decodeMbcContainer(build.mbcBytes);
+  const hostPermitted = options.allowedCapabilities ?? ['console', 'crypto', 'fs.read'];
+  const consoleDenied = decoded.denies.some((d) => capabilityCovers(d, 'console'));
+  const effectiveDeclared =
+    decoded.requires.length > 0 ? decoded.requires : consoleDenied ? [] : ['console'];
+  const grantedCapabilities = Array.from(new Set(effectiveDeclared)).filter(
+    (cap) =>
+      hostPermitted.some((hp) => capabilityCovers(hp, cap)) &&
+      !decoded.denies.some((d) => capabilityCovers(d, cap))
+  );
+
+  // Reject immediately if module explicitly requires a capability that host policy did not permit
+  const unpermittedReq = decoded.requires.find(
+    (reqCap) => !hostPermitted.some((hp) => capabilityCovers(hp, reqCap))
+  );
+  if (unpermittedReq) {
+    const err = `CapabilityDenied: backend route requires '${unpermittedReq}', which is not permitted by host policy [${hostPermitted.join(', ')}].`;
+    return {
+      ok: false,
+      status: 403,
+      contentType: 'application/json; charset=utf-8',
+      headers: {},
+      body: JSON.stringify({ error: err }),
+      stdout: [],
+      returnValue: 'void',
+      steps: 0,
+      durationMs: Date.now() - start,
+      grantedCapabilities,
+      diagnostics: [{ code: 'E_HOST_CAPABILITY_DENIED', message: err, line: 1, severity: 'error' }],
+      error: err,
+    };
+  }
+
+  const reqJson = JSON.stringify({
+    method: req.method || 'GET',
+    path: req.path || '/',
+    params: req.params || {},
+    query: req.query || {},
+    headers: req.headers || {},
+    body: req.body ?? null,
+    rawBody: req.rawBody || '',
+  });
+
+  const virtualFiles: Record<string, string> = {
+    ...(options.files || {}),
+    '__manifest_req/json.json': reqJson,
+    '__manifest_req/method.txt': String(req.method || 'GET'),
+    '__manifest_req/path.txt': String(req.path || '/'),
+    '__manifest_req/body.txt': String(
+      req.rawBody ?? (typeof req.body === 'string' ? req.body : req.body ? JSON.stringify(req.body) : '')
+    ),
+  };
+
+  const vmRes = await executeMbcInRustVm(build.mbcBytes, {
+    entryFunction: 'main',
+    grantedCapabilities,
+    virtualFiles,
+    maxSteps: options.maxSteps ?? 250_000,
+  });
+
+  const durationMs = Date.now() - start;
+  if (!vmRes.ok) {
+    return {
+      ok: false,
+      status: 500,
+      contentType: 'application/json; charset=utf-8',
+      headers: {},
+      body: JSON.stringify({ error: vmRes.error || 'Rust MVM execution trap' }),
+      stdout: vmRes.stdout,
+      returnValue: vmRes.returnValue,
+      steps: vmRes.steps,
+      durationMs,
+      grantedCapabilities,
+      diagnostics: [],
+      error: vmRes.error || 'Rust MVM execution trap',
+    };
+  }
+
+  const wireCandidate =
+    vmRes.stdout.find((line) => line.startsWith('__MANIFEST_HTTP_RESPONSE__[')) ??
+    (typeof vmRes.returnValue === 'string' && vmRes.returnValue.startsWith('__MANIFEST_HTTP_RESPONSE__[')
+      ? vmRes.returnValue
+      : vmRes.stdout.join('\n') || vmRes.returnValue);
+  const parsed = parseManifestHttpWireResponse(wireCandidate);
+
+  return {
+    ok: true,
+    status: parsed.status,
+    contentType: parsed.contentType,
+    headers: { 'x-manifest-runtime': 'mvm-v1' },
+    body: parsed.body,
+    stdout: vmRes.stdout,
+    returnValue: vmRes.returnValue,
+    steps: vmRes.steps,
+    durationMs,
+    grantedCapabilities,
+    diagnostics: build.diagnostics.map((d) => ({
+      code: d.code,
+      message: d.message,
+      line: d.line,
+      severity: d.severity,
+    })),
+  };
+}
+

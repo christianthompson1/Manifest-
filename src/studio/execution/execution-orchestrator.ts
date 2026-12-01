@@ -194,12 +194,23 @@ export class ExecutionOrchestrator {
     return Array.from(this.providers.values());
   }
 
-  private getNonExecutableInfo(file?: ProjectFile): { kind: ProjectKind; label: string; reason: string } | null {
+  private getNonExecutableInfo(
+    file?: ProjectFile,
+    project?: ManifestProject
+  ): { kind: ProjectKind; label: string; reason: string } | null {
     if (!file) return null;
     const lower = file.path.toLowerCase();
     const dotIdx = lower.lastIndexOf('.');
     if (dotIdx !== -1) {
       const ext = lower.slice(dotIdx);
+      if (
+        ext === '.ts' &&
+        project?.files?.some(
+          (f) => f.language === 'html' || f.path.toLowerCase().endsWith('.html') || f.path.toLowerCase().endsWith('.htm')
+        )
+      ) {
+        return null;
+      }
       if (NON_EXECUTABLE_SOURCE_EXTENSIONS[ext]) {
         return NON_EXECUTABLE_SOURCE_EXTENSIONS[ext];
       }
@@ -256,11 +267,17 @@ export class ExecutionOrchestrator {
         return hasHtml ? 'web' : 'javascript';
       }
 
+      if ((activeFile.language === 'typescript' || lowerPath.endsWith('.ts')) &&
+        project.files.some((f) => f.language === 'html' || f.path.endsWith('.html') || f.path.endsWith('.htm'))
+      ) {
+        return 'web';
+      }
+
       if (lowerPath === 'anchor.toml') {
         return 'solana';
       }
 
-      const nonExec = this.getNonExecutableInfo(activeFile);
+      const nonExec = this.getNonExecutableInfo(activeFile, project);
       if (nonExec) {
         return nonExec.kind;
       }
@@ -345,7 +362,7 @@ export class ExecutionOrchestrator {
 
     // Guard: If the user explicitly runs a non-executable source language file,
     // NEVER silently compile or preview src/main.manifest or index.html instead.
-    const nonExec = this.getNonExecutableInfo(activeFile);
+    const nonExec = this.getNonExecutableInfo(activeFile, project);
     if (nonExec && activeFile) {
       const msg = `Cannot execute "${activeFile.path}" (${nonExec.label}): ${nonExec.reason}`;
       return {
@@ -439,7 +456,7 @@ export class ExecutionOrchestrator {
       ? project.files.find((f) => f.path === resolvedActivePath)
       : undefined;
 
-    const nonExec = this.getNonExecutableInfo(activeFile);
+    const nonExec = this.getNonExecutableInfo(activeFile, project);
     if (nonExec && activeFile) {
       const msg = `Cannot build "${activeFile.path}" (${nonExec.label}): ${nonExec.reason}`;
       return {

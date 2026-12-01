@@ -1,0 +1,18 @@
+module escape_hatch_sandbox_client;
+
+requires console;
+provides [escape_hatch_worker_contract];
+
+import { res_ok, format_http_wire } from "manifest/server";
+import { json_field, json_bool_field, json_object } from "manifest/json";
+
+fn main() -> i64 effects(console) {
+    // Documents an explicit EscapeHatchContract payload boundary (inheritsManifestGuarantees: false)
+    let boundary_info: str = json_object([
+        json_field("isolation", "worker"),
+        json_field("requiredCapability", "console"),
+        json_bool_field("inheritsManifestGuarantees", false)
+    ]);
+    console.print(format_http_wire(res_ok(boundary_info)));
+    return 0;
+}
