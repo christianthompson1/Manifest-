@@ -6,7 +6,7 @@ This specification defines the authoritative static semantics, intermediate repr
 
 ## 1. Unified Architecture Invariant
 
-Smart contracts are **not** a separate DSL or Solana-only parser (`PROGRAM`). A Manifest contract lives inside a standard `SemanticModule` (`ast-v2.ts`) and lowers into `ContractMIR` inside `MIRModule` (`typed-ir.ts`).
+Smart contracts are **not** a separate DSL  (`PROGRAM`). A Manifest contract lives inside a standard `SemanticModule` (`ast-v2.ts`) and lowers into `ContractMIR` inside `MIRModule` (`typed-ir.ts`).
 
 The same canonical AST and Typed MIR drive:
 - **Manifest Virtual Machine (`mvm`)**: Stateful `ContractExecutionSession` + bytecode execution with atomic transaction rollback.
