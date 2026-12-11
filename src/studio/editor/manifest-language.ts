@@ -11,23 +11,25 @@ import { tags } from '@lezer/highlight';
 const CONTROL_KEYWORDS = new Set([
   'IF', 'ELSE', 'END', 'WHEN', 'REPEAT', 'TIMES', 'FOR', 'EACH',
   'RETURN', 'TRY', 'FAILED', 'WHILE', 'REQUIRE', 'MATCH', 'BREAK', 'CONTINUE',
-  'AWAIT', 'IMPORT', 'EXPORT', 'FROM',
+  'AWAIT', 'IMPORT', 'EXPORT', 'FROM', 'CHECK', 'FAIL', 'EMIT',
   'if', 'else', 'for', 'in', 'while', 'repeat', 'match', 'break', 'continue',
-  'return', 'await', 'import', 'export', 'from'
+  'return', 'await', 'import', 'export', 'from', 'check', 'fail', 'emit'
 ]);
 
 // Structural & definition keywords -> tags.definitionKeyword (Blue #569cd6)
 const DEFINITION_KEYWORDS = new Set([
   'MODULE', 'FUNCTION', 'RETURNS', 'LET', 'MUTABLE', 'CONSTANT',
   'STRUCT', 'ENUM', 'TRAIT', 'REQUIRES', 'PROVIDES', 'DENIES', 'EFFECTS', 'PURE', 'ASYNC',
+  'CONTRACT', 'STATE', 'ERROR', 'EVENT', 'INIT', 'ENTRY', 'VIEW', 'PAYABLE', 'SIGNER',
   'PROGRAM', 'ACCOUNT', 'INSTRUCTION',
   'module', 'fn', 'let', 'mut', 'const', 'struct', 'enum', 'trait',
-  'requires', 'provides', 'denies', 'effects', 'pure', 'async', 'pub'
+  'requires', 'provides', 'denies', 'effects', 'pure', 'async', 'pub',
+  'contract', 'state', 'error', 'event', 'init', 'entry', 'view', 'payable', 'signer'
 ]);
 
 // Statement & action keywords -> tags.keyword (Blue #569cd6)
 const STATEMENT_KEYWORDS = new Set([
-  'SET', 'TO', 'SHOW', 'SIGNER', 'INVOKE'
+  'SET', 'TO', 'SHOW', 'SIGNER', 'INVOKE', 'SELF'
 ]);
 
 // Logical operators & prepositions -> tags.operatorKeyword (Blue #569cd6)
@@ -35,11 +37,13 @@ const OPERATOR_KEYWORDS = new Set([
   'AND', 'OR', 'NOT', 'IN', 'INTO', 'WITH', 'AS', 'IS'
 ]);
 
-// Canonical Manifest v1.0 & Solana Types -> tags.typeName (Teal #4ec9b0)
+// Canonical Manifest v1.0, Unified Contract & Solana Types -> tags.typeName (Teal #4ec9b0)
 const TYPE_AND_PRIMITIVE_KEYWORDS = new Set([
   'Int', 'Float', 'Bool', 'Str', 'Void', 'Array', 'Map', 'Result', 'Option',
-  'i64', 'f64', 'bool', 'str', 'void',
+  'Address', 'Signer', 'StateMap',
+  'i64', 'f64', 'bool', 'str', 'void', 'address',
   'INT', 'FLOAT', 'BOOL', 'STR', 'VOID', 'ARRAY', 'MAP', 'RESULT', 'OPTION',
+  'STATE_MAP', 'SIGNER',
   'NUMBER', 'BOOLEAN', 'ADDRESS', 'PUBKEY', 'u64', 'u8', 'u16', 'u32', 'Pubkey'
 ]);
 
@@ -50,7 +54,7 @@ const EVENT_KEYWORDS = new Set([
 
 // Literal atoms -> tags.atom (Blue #569cd6)
 const LITERAL_ATOMS = new Set([
-  'true', 'false', 'TRUE', 'FALSE', 'null', 'NULL'
+  'true', 'false', 'TRUE', 'FALSE', 'null', 'NULL', 'self'
 ]);
 
 interface ManifestTokenizerState {

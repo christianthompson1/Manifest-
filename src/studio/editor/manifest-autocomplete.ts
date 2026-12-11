@@ -182,6 +182,132 @@ const PROFESSIONAL_COMPLETIONS: ManifestCompletionItem[] = [
   { label: 'str', type: 'type', detail: 'UTF-8 immutable string', info: 'Immutable UTF-8 string value.', boost: 89 },
   { label: 'void', type: 'type', detail: 'Unit / void return type', info: 'Indicates a function returns unit.', boost: 86 },
   { label: 'Result', type: 'type', detail: 'Result<T, E>', info: 'Explicit recoverable error type with Ok(v) and Err(e) variants.', template: 'Result<${1:i64}, ${2:str}>', boost: 88 },
+  {
+    label: 'contract',
+    type: 'class',
+    detail: 'contract Name { state { ... } }',
+    info: 'Declare a unified chain-neutral smart contract compiled across MVM, EVM, Solana, Move, and TON.',
+    template: 'contract ${1:Vault} {\n    state {\n        owner: Address;\n        balances: StateMap<Address, i64>;\n    }\n    error Unauthorized(caller: Address);\n    event Deposited(sender: Address, amount: i64);\n    init fn initialize(signer owner: Address) effects(state) {\n        self.owner = owner;\n    }\n    payable entry fn deposit(signer sender: Address, amount: i64) effects(state, token, event) {\n        check amount > 0 else fail Unauthorized(sender);\n        token.deposit(sender, amount);\n        self.balances.set(sender, self.balances.get(sender) + amount);\n        emit Deposited(sender, amount);\n    }\n    view fn balance_of(account: Address) -> i64 effects(state) {\n        return self.balances.get(account);\n    }\n}',
+    boost: 95,
+  },
+  {
+    label: 'state',
+    type: 'keyword',
+    detail: 'state { field: Type; }',
+    info: 'Persistent contract storage block accessed via self.<field>.',
+    template: 'state {\n    ${1:owner}: ${2:Address};\n}',
+    boost: 92,
+  },
+  {
+    label: 'error',
+    type: 'keyword',
+    detail: 'error Name(arg: Type);',
+    info: 'Declare a typed contract revert error for `check ... else fail`.',
+    template: 'error ${1:InsufficientBalance}(${2:available}: ${3:i64}, ${4:needed}: ${5:i64});',
+    boost: 90,
+  },
+  {
+    label: 'event',
+    type: 'keyword',
+    detail: 'event Name(arg: Type);',
+    info: 'Declare a structured contract event emitted during state transitions.',
+    template: 'event ${1:Deposited}(${2:sender}: ${3:Address}, ${4:amount}: ${5:i64});',
+    boost: 90,
+  },
+  {
+    label: 'emit',
+    type: 'keyword',
+    detail: 'emit EventName(args...);',
+    info: 'Emit a declared contract event (rolled back atomically on failure; forbidden in view).',
+    template: 'emit ${1:Deposited}(${2:sender}, ${3:amount});',
+    boost: 89,
+  },
+  {
+    label: 'init fn',
+    type: 'function',
+    detail: 'init fn initialize(signer owner: Address) { ... }',
+    info: 'Declare the single deployment-time contract initializer.',
+    template: 'init fn ${1:initialize}(signer ${2:owner}: Address) effects(state) {\n    self.owner = ${2:owner};\n}',
+    boost: 91,
+  },
+  {
+    label: 'entry fn',
+    type: 'function',
+    detail: 'entry fn name(signer caller: Address, ...) { ... }',
+    info: 'Declare a public state-mutating contract entry method.',
+    template: 'entry fn ${1:execute}(signer ${2:caller}: Address) effects(state) {\n    ${3}\n}',
+    boost: 91,
+  },
+  {
+    label: 'payable entry fn',
+    type: 'function',
+    detail: 'payable entry fn deposit(signer sender: Address, amount: i64) { ... }',
+    info: 'Declare a payable contract entrypoint permitted to call `token.deposit`.',
+    template: 'payable entry fn ${1:deposit}(signer ${2:sender}: Address, ${3:amount}: i64) effects(state, token, event) {\n    token.deposit(${2:sender}, ${3:amount});\n}',
+    boost: 91,
+  },
+  {
+    label: 'view fn',
+    type: 'function',
+    detail: 'view fn query(...) -> T { ... }',
+    info: 'Declare a read-only contract query (mutations, emit, and token calls statically rejected).',
+    template: 'view fn ${1:balance_of}(${2:account}: Address) -> ${3:i64} effects(state) {\n    return ${4:0};\n}',
+    boost: 91,
+  },
+  {
+    label: 'check',
+    type: 'keyword',
+    detail: 'check cond else fail Err(args);',
+    info: 'Assert a boolean condition or revert atomically with a declared contract error.',
+    template: 'check ${1:amount > 0} else fail ${2:ZeroAmount}();',
+    boost: 92,
+  },
+  {
+    label: 'signer',
+    type: 'keyword',
+    detail: 'signer param: Address',
+    info: 'Authenticated transaction signer parameter verified against caller authority.',
+    boost: 88,
+  },
+  {
+    label: 'Address',
+    type: 'type',
+    detail: 'Chain-neutral account address',
+    info: 'Chain-neutral principal address primitive.',
+    boost: 89,
+  },
+  {
+    label: 'Signer',
+    type: 'type',
+    detail: 'Signer<Address>',
+    info: 'Authenticated signer address wrapper; plain Address cannot satisfy Signer<Address>.',
+    template: 'Signer<Address>',
+    boost: 88,
+  },
+  {
+    label: 'StateMap',
+    type: 'type',
+    detail: 'StateMap<K, V>',
+    info: 'Persistent contract storage mapping (legal only inside contract state blocks).',
+    template: 'StateMap<${1:Address}, ${2:i64}>',
+    boost: 89,
+  },
+  {
+    label: 'token.deposit',
+    type: 'function',
+    detail: 'token.deposit(from: Signer<Address>, amount: i64)',
+    info: 'Accept attached tokens inside a `payable entry` method (`token` capability).',
+    template: 'token.deposit(${1:sender}, ${2:amount})',
+    boost: 86,
+  },
+  {
+    label: 'token.transfer',
+    type: 'function',
+    detail: 'token.transfer(to: Address, amount: i64)',
+    info: 'Transfer tokens from contract balance to a recipient (`token` capability).',
+    template: 'token.transfer(${1:recipient}, ${2:amount})',
+    boost: 86,
+  },
 ];
 
 // Beginner Profile Completions (v1.0)
@@ -271,6 +397,25 @@ const BEGINNER_V1_COMPLETIONS: ManifestCompletionItem[] = [
   { label: 'Bool', type: 'type', detail: 'Boolean (same as bool)', info: 'Normalizes to bool in SemanticModule.', boost: 89 },
   { label: 'Text', type: 'type', detail: 'UTF-8 string (same as str)', info: 'Normalizes to str in SemanticModule.', boost: 89 },
   { label: 'Void', type: 'type', detail: 'Void unit return type', info: 'Normalizes to void in SemanticModule.', boost: 86 },
+  {
+    label: 'CONTRACT',
+    type: 'class',
+    detail: 'CONTRACT Name ... END',
+    info: 'Declare a unified chain-neutral smart contract (Beginner Profile).',
+    template: 'CONTRACT ${1:Vault}\n    STATE\n        owner: Address\n        balances: StateMap<Address, Int>\n    END\n    ERROR Unauthorized(caller: Address)\n    EVENT Deposited(sender: Address, amount: Int)\n    INIT FUNCTION initialize(SIGNER owner: Address) EFFECTS state\n        SET self.owner TO owner\n    END\n    PAYABLE ENTRY FUNCTION deposit(SIGNER sender: Address, amount: Int) EFFECTS state, token, event\n        CHECK amount > 0 ELSE FAIL Unauthorized(sender)\n        token.deposit(sender, amount)\n        self.balances.set(sender, self.balances.get(sender) + amount)\n        EMIT Deposited(sender, amount)\n    END\n    VIEW FUNCTION balance_of(account: Address) RETURNS Int EFFECTS state\n        RETURN self.balances.get(account)\n    END\nEND',
+    boost: 94,
+  },
+  { label: 'ERROR', type: 'keyword', detail: 'ERROR Name(arg: Type)', info: 'Declare a typed contract revert error (Beginner Profile).', template: 'ERROR ${1:ZeroAmount}()', boost: 88 },
+  { label: 'EVENT', type: 'keyword', detail: 'EVENT Name(arg: Type)', info: 'Declare a contract event (Beginner Profile).', template: 'EVENT ${1:Deposited}(${2:sender}: Address, ${3:amount}: Int)', boost: 88 },
+  { label: 'EMIT', type: 'keyword', detail: 'EMIT EventName(args...)', info: 'Emit a declared contract event (Beginner Profile).', template: 'EMIT ${1:Deposited}(${2:sender}, ${3:amount})', boost: 87 },
+  { label: 'INIT FUNCTION', type: 'function', detail: 'INIT FUNCTION name(...) ... END', info: 'Contract one-time initializer (Beginner Profile).', template: 'INIT FUNCTION ${1:initialize}(SIGNER ${2:owner}: Address) EFFECTS state\n    SET self.owner TO ${2:owner}\nEND', boost: 90 },
+  { label: 'ENTRY FUNCTION', type: 'function', detail: 'ENTRY FUNCTION name(...) ... END', info: 'Public state-mutating contract method (Beginner Profile).', template: 'ENTRY FUNCTION ${1:withdraw}(SIGNER ${2:caller}: Address, ${3:amount}: Int) EFFECTS state, token, event\n    ${4}\nEND', boost: 90 },
+  { label: 'PAYABLE ENTRY FUNCTION', type: 'function', detail: 'PAYABLE ENTRY FUNCTION deposit(...) ... END', info: 'Payable contract entrypoint permitting token.deposit (Beginner Profile).', template: 'PAYABLE ENTRY FUNCTION ${1:deposit}(SIGNER ${2:sender}: Address, ${3:amount}: Int) EFFECTS state, token, event\n    token.deposit(${2:sender}, ${3:amount})\nEND', boost: 90 },
+  { label: 'VIEW FUNCTION', type: 'function', detail: 'VIEW FUNCTION name(...) RETURNS Type ... END', info: 'Read-only contract query (Beginner Profile).', template: 'VIEW FUNCTION ${1:balance_of}(${2:account}: Address) RETURNS Int EFFECTS state\n    RETURN ${3:0}\nEND', boost: 90 },
+  { label: 'CHECK', type: 'keyword', detail: 'CHECK cond ELSE FAIL Err(args)', info: 'Verify condition or revert atomically with declared error.', template: 'CHECK ${1:amount > 0} ELSE FAIL ${2:ZeroAmount}()', boost: 91 },
+  { label: 'SIGNER', type: 'keyword', detail: 'SIGNER param: Address', info: 'Authenticated signer parameter (Beginner Profile).', boost: 87 },
+  { label: 'Address', type: 'type', detail: 'Chain-neutral account address', info: 'Chain-neutral principal address primitive.', boost: 88 },
+  { label: 'StateMap', type: 'type', detail: 'StateMap<K, V>', info: 'Persistent contract storage mapping (state block only).', template: 'StateMap<${1:Address}, ${2:Int}>', boost: 88 },
 ];
 
 // Standard Library Intrinsics Completions
@@ -415,6 +560,16 @@ async function extractDocumentScope(docText: string): Promise<ManifestCompletion
     addUnique({ label: match[1], type: 'function', detail: 'Function', boost: 68 });
   }
 
+  const contractRegex = /\b(?:contract|CONTRACT)\s+([a-zA-Z_][a-zA-Z0-9_]*)/g;
+  while ((match = contractRegex.exec(docText)) !== null) {
+    addUnique({ label: match[1], type: 'class', detail: 'Contract', boost: 72 });
+  }
+
+  const errEvRegex = /\b(?:error|ERROR|event|EVENT)\s+([a-zA-Z_][a-zA-Z0-9_]*)/g;
+  while ((match = errEvRegex.exec(docText)) !== null) {
+    addUnique({ label: match[1], type: 'type', detail: 'Contract Error / Event', boost: 66 });
+  }
+
   const varRegex = /\b(?:let\s+mut|let|const|LET\s+MUTABLE|LET|CONSTANT|SET)\s+([a-zA-Z_][a-zA-Z0-9_]*)/g;
   while ((match = varRegex.exec(docText)) !== null) {
     addUnique({ label: match[1], type: 'variable', detail: 'Binding', boost: 64 });
@@ -484,6 +639,9 @@ const CAPABILITY_DOCS: Record<string, string> = {
   time: 'Host Capability `time`: Permits reading wall-clock or monotonic timestamps (std::time::now_ms).',
   crypto: 'Host Capability `crypto`: Permits cryptographic hashing and digest intrinsics (std::crypto::sha256).',
   db: 'Host Capability `db`: Permits key-value store reads/writes (std::db::get, std::db::put).',
+  state: 'Contract Capability `state`: Permits persistent contract `state` reads and mutations (`self.<field>`, `StateMap`).',
+  token: 'Contract Capability `token`: Permits value transfers (`token.deposit` in `payable entry`, `token.transfer`).',
+  event: 'Contract Capability `event`: Permits structured contract event emission (`emit EventName(...)`).',
 };
 
 /**

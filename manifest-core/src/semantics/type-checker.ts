@@ -1,5 +1,8 @@
 import {
   AssignTarget,
+  ContractDecl,
+  ContractFnRole,
+  ContractMethodDecl,
   FnDecl,
   MatchPattern,
   SemanticExpr,
@@ -15,10 +18,12 @@ import {
   SemanticDiagnostic,
   SemanticType,
   substituteTypeParams,
+  T_ADDRESS,
   T_ANY,
   T_BOOL,
   T_F64,
   T_I64,
+  T_SIGNER,
   T_STR,
   T_VOID,
   typesCompatible,
@@ -32,12 +37,55 @@ interface SymbolEntry {
   span: SourceSpan;
 }
 
+export interface ContractStateFieldInfo {
+  name: string;
+  type: SemanticType;
+  span: SourceSpan;
+}
+
+export interface ContractErrorInfo {
+  name: string;
+  fields: Array<{ name: string; type: SemanticType }>;
+  span: SourceSpan;
+}
+
+export interface ContractEventInfo {
+  name: string;
+  fields: Array<{ name: string; type: SemanticType }>;
+  span: SourceSpan;
+}
+
+export interface ContractMethodInfo {
+  name: string;
+  role: ContractFnRole;
+  isPayable: boolean;
+  signature: FunctionSignature;
+  mutatesState: boolean;
+}
+
+export interface ContractCheckInfo {
+  name: string;
+  exported: boolean;
+  stateFields: ContractStateFieldInfo[];
+  errors: Map<string, ContractErrorInfo>;
+  events: Map<string, ContractEventInfo>;
+  methods: Map<string, ContractMethodInfo>;
+  span: SourceSpan;
+}
+
+interface ContractCheckContext {
+  contract: ContractCheckInfo;
+  method: ContractMethodInfo;
+  selfType: SemanticType;
+}
+
 export interface TypeCheckResult {
   valid: boolean;
   diagnostics: SemanticDiagnostic[];
   structs: Map<string, SemanticType>;
   enums: Map<string, SemanticType>;
   functions: Map<string, FunctionSignature>;
+  contracts: Map<string, ContractCheckInfo>;
   exprTypes: WeakMap<SemanticExpr, SemanticType>;
 }
 
@@ -46,6 +94,7 @@ export class TypeChecker {
   private structs = new Map<string, SemanticType>();
   private enums = new Map<string, SemanticType>();
   private functions = new Map<string, FunctionSignature>();
+  private contracts = new Map<string, ContractCheckInfo>();
   private exprTypes = new WeakMap<SemanticExpr, SemanticType>();
 
   public check(module: SemanticModule): TypeCheckResult {
@@ -53,6 +102,7 @@ export class TypeChecker {
     this.structs.clear();
     this.enums.clear();
     this.functions.clear();
+    this.contracts.clear();
 
     // Built-in Result<T, E> enum template
     this.enums.set('Result', {
@@ -152,10 +202,21 @@ export class TypeChecker {
         this.error('E_DUPLICATE_FN', `Duplicate function '${fn.name}'`, fn.span);
       }
       const tpSet = new Set(fn.typeParams);
-      const params = fn.params.map((p) => ({
-        name: p.name,
-        type: resolveTypeNode(p.type, this.structs, this.enums, tpSet, this.diagnostics),
-      }));
+      const params = fn.params.map((p) => {
+        const resolved = resolveTypeNode(p.type, this.structs, this.enums, tpSet, this.diagnostics);
+        if (p.isSigner && resolved.kind !== 'address' && resolved.kind !== 'signer' && resolved.kind !== 'any') {
+          this.error(
+            'E_SIGNER_NOT_ADDRESS',
+            `Signer parameter '${p.name}' must have type 'Address', found '${formatSemanticType(resolved)}'`,
+            p.span
+          );
+        }
+        return {
+          name: p.name,
+          type: p.isSigner ? T_SIGNER : resolved,
+          ...(p.isSigner ? { isSigner: true } : {}),
+        };
+      });
       const returnType = resolveTypeNode(
         fn.returnType,
         this.structs,
@@ -174,6 +235,150 @@ export class TypeChecker {
         declaredEffects: fn.effects,
         hasExplicitEffects: fn.hasExplicitEffects,
         span: fn.span,
+      });
+    }
+
+    // 5.5. Register contract declarations (persistent state, errors, events, methods)
+    const contractSelfTypes = new Map<string, SemanticType>();
+    for (const c of module.contracts || []) {
+      if (this.contracts.has(c.name)) {
+        this.error('E_DUPLICATE_CONTRACT', `Duplicate contract declaration '${c.name}'`, c.span);
+      }
+      if (c.duplicateStateBlock) {
+        this.error(
+          'E_MULTIPLE_STATE_BLOCKS',
+          `Contract '${c.name}' may declare at most one persistent 'state' block`,
+          c.span
+        );
+      }
+
+      const seenState = new Set<string>();
+      const stateFields: ContractStateFieldInfo[] = [];
+      for (const f of c.stateFields) {
+        if (seenState.has(f.name)) {
+          this.error('E_DUPLICATE_FIELD', `Duplicate state field '${f.name}' in contract '${c.name}'`, f.span);
+        }
+        seenState.add(f.name);
+        const fType = resolveTypeNode(f.type, this.structs, this.enums, new Set(), this.diagnostics, true);
+        stateFields.push({ name: f.name, type: fType, span: f.span });
+      }
+
+      const selfType: SemanticType = {
+        kind: 'struct',
+        name: c.name,
+        typeArgs: [],
+        fields: stateFields.map((sf) => ({ name: sf.name, type: sf.type })),
+      };
+      contractSelfTypes.set(c.name, selfType);
+
+      const errorsMap = new Map<string, ContractErrorInfo>();
+      for (const err of c.errors) {
+        if (errorsMap.has(err.name)) {
+          this.error('E_DUPLICATE_ERROR', `Duplicate error '${err.name}' in contract '${c.name}'`, err.span);
+        }
+        const fields = err.fields.map((ef) => ({
+          name: ef.name,
+          type: resolveTypeNode(ef.type, this.structs, this.enums, new Set(), this.diagnostics),
+        }));
+        errorsMap.set(err.name, { name: err.name, fields, span: err.span });
+      }
+
+      const eventsMap = new Map<string, ContractEventInfo>();
+      for (const ev of c.events) {
+        if (eventsMap.has(ev.name)) {
+          this.error('E_DUPLICATE_EVENT', `Duplicate event '${ev.name}' in contract '${c.name}'`, ev.span);
+        }
+        const fields = ev.fields.map((ef) => ({
+          name: ef.name,
+          type: resolveTypeNode(ef.type, this.structs, this.enums, new Set(), this.diagnostics),
+        }));
+        eventsMap.set(ev.name, { name: ev.name, fields, span: ev.span });
+      }
+
+      const methodsMap = new Map<string, ContractMethodInfo>();
+      let initCount = 0;
+      for (const m of c.methods) {
+        if (methodsMap.has(m.name)) {
+          this.error('E_DUPLICATE_FN', `Duplicate method '${m.name}' in contract '${c.name}'`, m.span);
+        }
+        if (m.role === 'init') {
+          initCount++;
+          if (initCount > 1) {
+            this.error('E_MULTIPLE_INIT', `Contract '${c.name}' may declare at most one 'init fn'`, m.span);
+          }
+        }
+        if (m.role === 'view' && m.isPayable) {
+          this.error('E_VIEW_MUTATION', `Read-only 'view fn ${m.name}' cannot be declared 'payable'`, m.span);
+        }
+        const tpSet = new Set(m.typeParams);
+        const params = m.params.map((p) => {
+          const resolved = resolveTypeNode(p.type, this.structs, this.enums, tpSet, this.diagnostics);
+          if (p.isSigner && resolved.kind !== 'address' && resolved.kind !== 'signer' && resolved.kind !== 'any') {
+            this.error(
+              'E_SIGNER_NOT_ADDRESS',
+              `Signer parameter '${p.name}' in '${c.name}.${m.name}' must have type 'Address', found '${formatSemanticType(resolved)}'`,
+              p.span
+            );
+          }
+          return {
+            name: p.name,
+            type: p.isSigner ? T_SIGNER : resolved,
+            ...(p.isSigner ? { isSigner: true } : {}),
+          };
+        });
+        const returnType = resolveTypeNode(m.returnType, this.structs, this.enums, tpSet, this.diagnostics);
+        const sig: FunctionSignature = {
+          name: m.name,
+          moduleName: module.moduleName,
+          exported: m.role !== 'helper',
+          isAsync: m.isAsync,
+          role: m.role,
+          isPayable: m.isPayable,
+          typeParams: m.typeParams,
+          params,
+          returnType,
+          declaredEffects: m.effects,
+          hasExplicitEffects: m.hasExplicitEffects,
+          span: m.span,
+        };
+        const directMut = stmtsMutateContractState(m.body);
+        methodsMap.set(m.name, {
+          name: m.name,
+          role: m.role,
+          isPayable: m.isPayable,
+          signature: sig,
+          mutatesState: directMut,
+        });
+        this.functions.set(`${c.name}.${m.name}`, sig);
+      }
+
+      // Compute transitive mutation status across contract methods
+      let mutChanged = true;
+      while (mutChanged) {
+        mutChanged = false;
+        for (const m of c.methods) {
+          const info = methodsMap.get(m.name)!;
+          if (info.mutatesState) continue;
+          const callees = collectStmtsContractCallees(m.body);
+          for (const calleeName of callees) {
+            const target = methodsMap.get(calleeName);
+            if (target && (target.mutatesState || target.role === 'entry' || target.role === 'init')) {
+              info.mutatesState = true;
+              mutChanged = true;
+              break;
+            }
+          }
+        }
+      }
+
+      this.contracts.set(c.name, {
+        name: c.name,
+        exported: c.exported,
+        stateFields,
+        errors: errorsMap,
+        events: eventsMap,
+        methods: methodsMap,
+        span: c.span,
       });
     }
 
@@ -238,14 +443,101 @@ export class TypeChecker {
       this.checkFunction(fn, rootScope);
     }
 
+    // 8. Check contract state default initializers and contract method bodies
+    for (const c of module.contracts || []) {
+      const info = this.contracts.get(c.name)!;
+      const selfType = contractSelfTypes.get(c.name)!;
+      for (const sf of c.stateFields) {
+        if (sf.init) {
+          const sfInfo = info.stateFields.find((x) => x.name === sf.name);
+          const initType = this.inferExpr(sf.init, [rootScope], new Set());
+          if (sfInfo && !typesCompatible(sfInfo.type, initType)) {
+            this.error(
+              'E_TYPE_MISMATCH',
+              `Default initializer for state field '${c.name}.${sf.name}' expects '${formatSemanticType(sfInfo.type)}', got '${formatSemanticType(initType)}'`,
+              sf.span
+            );
+          }
+        }
+      }
+      for (const m of c.methods) {
+        const mInfo = info.methods.get(m.name)!;
+        this.checkContractMethod(c, info, m, mInfo, selfType, rootScope);
+      }
+    }
+
     return {
       valid: !this.diagnostics.some((d) => d.severity === 'error'),
       diagnostics: this.diagnostics,
       structs: this.structs,
       enums: this.enums,
       functions: this.functions,
+      contracts: this.contracts,
       exprTypes: this.exprTypes,
     };
+  }
+
+  private checkContractMethod(
+    _contractDecl: ContractDecl,
+    contractInfo: ContractCheckInfo,
+    method: ContractMethodDecl,
+    methodInfo: ContractMethodInfo,
+    selfType: SemanticType,
+    moduleScope: Map<string, SymbolEntry>
+  ): void {
+    const fnScope = new Map<string, SymbolEntry>();
+    const tpSet = new Set(method.typeParams);
+    const sig = methodInfo.signature;
+
+    fnScope.set('self', {
+      name: 'self',
+      type: selfType,
+      mutable: method.role !== 'view',
+      isConst: false,
+      span: method.span,
+    });
+
+    for (let i = 0; i < method.params.length; i++) {
+      const p = method.params[i];
+      if (fnScope.has(p.name)) {
+        this.error('E_DUPLICATE_PARAM', `Duplicate parameter '${p.name}' in '${contractInfo.name}.${method.name}'`, p.span);
+      }
+      fnScope.set(p.name, {
+        name: p.name,
+        type: sig.params[i].type,
+        mutable: false,
+        isConst: false,
+        span: p.span,
+      });
+    }
+
+    const ctx: ContractCheckContext = {
+      contract: contractInfo,
+      method: methodInfo,
+      selfType,
+    };
+
+    const definitelyReturns = this.checkBlock(
+      method.body,
+      [moduleScope, fnScope],
+      sig.returnType,
+      0,
+      method.isAsync,
+      tpSet,
+      ctx
+    );
+
+    if (
+      sig.returnType.kind !== 'void' &&
+      sig.returnType.kind !== 'any' &&
+      !definitelyReturns
+    ) {
+      this.error(
+        'E_MISSING_RETURN',
+        `Contract method '${contractInfo.name}.${method.name}' must return a value of type '${formatSemanticType(sig.returnType)}' on all control-flow paths`,
+        method.span
+      );
+    }
   }
 
   private checkFunction(fn: FnDecl, moduleScope: Map<string, SymbolEntry>): void {
@@ -295,7 +587,8 @@ export class TypeChecker {
     expectedReturn: SemanticType,
     loopDepth: number,
     inAsync: boolean,
-    typeParams: Set<string>
+    typeParams: Set<string>,
+    contractCtx?: ContractCheckContext
   ): boolean {
     const localScope = new Map<string, SymbolEntry>();
     const nextScopes = [...scopes, localScope];
@@ -309,7 +602,8 @@ export class TypeChecker {
         expectedReturn,
         loopDepth,
         inAsync,
-        typeParams
+        typeParams,
+        contractCtx
       );
       if (stmtReturns) returned = true;
     }
@@ -324,12 +618,13 @@ export class TypeChecker {
     expectedReturn: SemanticType,
     loopDepth: number,
     inAsync: boolean,
-    typeParams: Set<string>
+    typeParams: Set<string>,
+    contractCtx?: ContractCheckContext
   ): boolean {
     switch (stmt.kind) {
       case 'VarStmt': {
         const d = stmt.decl;
-        const initType = this.inferExpr(d.init, scopes, typeParams, inAsync);
+        const initType = this.inferExpr(d.init, scopes, typeParams, inAsync, contractCtx);
         const targetType =
           d.typeAnnotation.kind === 'InferredType'
             ? initType
@@ -368,7 +663,7 @@ export class TypeChecker {
 
       case 'ConstStmt': {
         const d = stmt.decl;
-        const initType = this.inferExpr(d.init, scopes, typeParams, inAsync);
+        const initType = this.inferExpr(d.init, scopes, typeParams, inAsync, contractCtx);
         const targetType =
           d.typeAnnotation.kind === 'InferredType'
             ? initType
@@ -399,18 +694,18 @@ export class TypeChecker {
       }
 
       case 'AssignStmt': {
-        const valType = this.inferExpr(stmt.value, scopes, typeParams, inAsync);
-        this.checkAssignTarget(stmt.target, valType, scopes, currentScope, typeParams, inAsync);
+        const valType = this.inferExpr(stmt.value, scopes, typeParams, inAsync, contractCtx);
+        this.checkAssignTarget(stmt.target, valType, scopes, currentScope, typeParams, inAsync, contractCtx);
         return false;
       }
 
       case 'ExprStmt': {
-        this.inferExpr(stmt.expr, scopes, typeParams, inAsync);
+        this.inferExpr(stmt.expr, scopes, typeParams, inAsync, contractCtx);
         return false;
       }
 
       case 'IfStmt': {
-        const condType = this.inferExpr(stmt.condition, scopes, typeParams, inAsync);
+        const condType = this.inferExpr(stmt.condition, scopes, typeParams, inAsync, contractCtx);
         if (!typesCompatible(T_BOOL, condType)) {
           this.error(
             'E_COND_NOT_BOOL',
@@ -424,7 +719,8 @@ export class TypeChecker {
           expectedReturn,
           loopDepth,
           inAsync,
-          typeParams
+          typeParams,
+          contractCtx
         );
         const elseRet =
           stmt.elseBranch.length > 0 &&
@@ -434,13 +730,14 @@ export class TypeChecker {
             expectedReturn,
             loopDepth,
             inAsync,
-            typeParams
+            typeParams,
+            contractCtx
           );
         return Boolean(thenRet && elseRet);
       }
 
       case 'WhileStmt': {
-        const condType = this.inferExpr(stmt.condition, scopes, typeParams, inAsync);
+        const condType = this.inferExpr(stmt.condition, scopes, typeParams, inAsync, contractCtx);
         if (!typesCompatible(T_BOOL, condType)) {
           this.error(
             'E_COND_NOT_BOOL',
@@ -448,12 +745,12 @@ export class TypeChecker {
             stmt.condition.span
           );
         }
-        this.checkBlock(stmt.body, scopes, expectedReturn, loopDepth + 1, inAsync, typeParams);
+        this.checkBlock(stmt.body, scopes, expectedReturn, loopDepth + 1, inAsync, typeParams, contractCtx);
         return false;
       }
 
       case 'ForInStmt': {
-        const iterType = this.inferExpr(stmt.iterable, scopes, typeParams, inAsync);
+        const iterType = this.inferExpr(stmt.iterable, scopes, typeParams, inAsync, contractCtx);
         let elemType: SemanticType = T_ANY;
         if (iterType.kind === 'array') {
           elemType = iterType.element;
@@ -478,13 +775,14 @@ export class TypeChecker {
           expectedReturn,
           loopDepth + 1,
           inAsync,
-          typeParams
+          typeParams,
+          contractCtx
         );
         return false;
       }
 
       case 'RepeatStmt': {
-        const countType = this.inferExpr(stmt.count, scopes, typeParams, inAsync);
+        const countType = this.inferExpr(stmt.count, scopes, typeParams, inAsync, contractCtx);
         if (!typesCompatible(T_I64, countType)) {
           this.error(
             'E_REPEAT_COUNT_TYPE',
@@ -492,7 +790,7 @@ export class TypeChecker {
             stmt.count.span
           );
         }
-        this.checkBlock(stmt.body, scopes, expectedReturn, loopDepth + 1, inAsync, typeParams);
+        this.checkBlock(stmt.body, scopes, expectedReturn, loopDepth + 1, inAsync, typeParams, contractCtx);
         return false;
       }
 
@@ -525,7 +823,7 @@ export class TypeChecker {
           }
           return true;
         }
-        const valType = this.inferExpr(stmt.value, scopes, typeParams, inAsync);
+        const valType = this.inferExpr(stmt.value, scopes, typeParams, inAsync, contractCtx);
         if (!typesCompatible(expectedReturn, valType)) {
           this.error(
             'E_RETURN_TYPE_MISMATCH',
@@ -537,7 +835,7 @@ export class TypeChecker {
       }
 
       case 'MatchStmt': {
-        const subjType = this.inferExpr(stmt.subject, scopes, typeParams, inAsync);
+        const subjType = this.inferExpr(stmt.subject, scopes, typeParams, inAsync, contractCtx);
         let hasWildcard = false;
         const coveredVariants = new Set<string>();
         let allArmsReturn = stmt.arms.length > 0;
@@ -553,7 +851,8 @@ export class TypeChecker {
             expectedReturn,
             loopDepth,
             inAsync,
-            typeParams
+            typeParams,
+            contractCtx
           );
           if (!armRet) allArmsReturn = false;
         }
@@ -606,7 +905,7 @@ export class TypeChecker {
           stmt.span,
           `Replace 'try / catch' with a function returning 'Result<T, str>' and handle errors with 'match' or '?'.`
         );
-        this.checkBlock(stmt.tryBody, scopes, expectedReturn, loopDepth, inAsync, typeParams);
+        this.checkBlock(stmt.tryBody, scopes, expectedReturn, loopDepth, inAsync, typeParams, contractCtx);
         const catchScope = new Map<string, SymbolEntry>();
         if (stmt.errBinding) {
           catchScope.set(stmt.errBinding, {
@@ -623,8 +922,84 @@ export class TypeChecker {
           expectedReturn,
           loopDepth,
           inAsync,
-          typeParams
+          typeParams,
+          contractCtx
         );
+        return false;
+      }
+
+      case 'EmitStmt': {
+        const argTypes = stmt.args.map((a) => this.inferExpr(a, scopes, typeParams, inAsync, contractCtx));
+        if (!contractCtx) {
+          this.error('E_EMIT_OUTSIDE_CONTRACT', `'emit ${stmt.eventName}' can only be used inside a contract method`, stmt.span);
+          return false;
+        }
+        if (contractCtx.method.role === 'view') {
+          this.error('E_VIEW_MUTATION', `Read-only 'view fn ${contractCtx.method.name}' cannot emit event '${stmt.eventName}'`, stmt.span);
+        }
+        const ev = contractCtx.contract.events.get(stmt.eventName);
+        if (!ev) {
+          this.error('E_UNKNOWN_EVENT', `Unknown event '${stmt.eventName}' in contract '${contractCtx.contract.name}'`, stmt.span);
+          return false;
+        }
+        if (argTypes.length !== ev.fields.length) {
+          this.error(
+            'E_EVENT_ARG_MISMATCH',
+            `Event '${ev.name}' expects ${ev.fields.length} argument(s), got ${argTypes.length}`,
+            stmt.span
+          );
+          return false;
+        }
+        for (let i = 0; i < ev.fields.length; i++) {
+          if (!typesCompatible(ev.fields[i].type, argTypes[i])) {
+            this.error(
+              'E_EVENT_ARG_MISMATCH',
+              `Event '${ev.name}' field '${ev.fields[i].name}' expects '${formatSemanticType(ev.fields[i].type)}', got '${formatSemanticType(argTypes[i])}'`,
+              stmt.args[i].span
+            );
+          }
+        }
+        return false;
+      }
+
+      case 'CheckFailStmt': {
+        const condType = this.inferExpr(stmt.condition, scopes, typeParams, inAsync, contractCtx);
+        if (!typesCompatible(T_BOOL, condType)) {
+          this.error(
+            'E_CHECK_CONDITION_TYPE',
+            `'check' condition must have type 'bool', found '${formatSemanticType(condType)}'`,
+            stmt.condition.span
+          );
+        }
+        const argTypes = stmt.args.map((a) => this.inferExpr(a, scopes, typeParams, inAsync, contractCtx));
+        if (stmt.errorName !== '__MessageError' && contractCtx) {
+          const errDecl = contractCtx.contract.errors.get(stmt.errorName);
+          if (!errDecl) {
+            this.error(
+              'E_UNKNOWN_ERROR',
+              `Unknown error '${stmt.errorName}' in contract '${contractCtx.contract.name}'`,
+              stmt.span
+            );
+          } else {
+            if (argTypes.length !== errDecl.fields.length) {
+              this.error(
+                'E_ERROR_ARG_MISMATCH',
+                `Error '${errDecl.name}' expects ${errDecl.fields.length} argument(s), got ${argTypes.length}`,
+                stmt.span
+              );
+            } else {
+              for (let i = 0; i < errDecl.fields.length; i++) {
+                if (!typesCompatible(errDecl.fields[i].type, argTypes[i])) {
+                  this.error(
+                    'E_ERROR_ARG_MISMATCH',
+                    `Error '${errDecl.name}' field '${errDecl.fields[i].name}' expects '${formatSemanticType(errDecl.fields[i].type)}', got '${formatSemanticType(argTypes[i])}'`,
+                    stmt.args[i].span
+                  );
+                }
+              }
+            }
+          }
+        }
         return false;
       }
     }
@@ -726,7 +1101,8 @@ export class TypeChecker {
     scopes: Array<Map<string, SymbolEntry>>,
     currentScope: Map<string, SymbolEntry>,
     typeParams: Set<string>,
-    inAsync: boolean
+    inAsync: boolean,
+    contractCtx?: ContractCheckContext
   ): void {
     if (target.kind === 'VarTarget') {
       const sym = this.lookupSymbol(target.name, scopes);
@@ -767,7 +1143,14 @@ export class TypeChecker {
     }
 
     if (target.kind === 'FieldTarget') {
-      if (target.object.kind === 'Identifier') {
+      const isSelfWrite = isSelfRootExpr(target.object);
+      if (isSelfWrite && contractCtx && contractCtx.method.role === 'view') {
+        this.error(
+          'E_VIEW_MUTATION',
+          `Read-only 'view fn ${contractCtx.method.name}' cannot mutate contract state field '${target.field}'`,
+          target.span
+        );
+      } else if (target.object.kind === 'Identifier') {
         const rootSym = this.lookupSymbol(target.object.name, scopes);
         if (rootSym && !rootSym.mutable) {
           this.error(
@@ -777,13 +1160,19 @@ export class TypeChecker {
           );
         }
       }
-      const objType = this.inferExpr(target.object, scopes, typeParams, inAsync);
+      const objType = this.inferExpr(target.object, scopes, typeParams, inAsync, contractCtx);
       if (objType.kind === 'struct') {
         const f = objType.fields.find((x) => x.name === target.field);
         if (!f) {
           this.error(
             'E_UNKNOWN_FIELD',
-            `Struct '${objType.name}' has no field '${target.field}'`,
+            `${isSelfWrite ? `Contract '${objType.name}' has no state field` : `Struct '${objType.name}' has no field`} '${target.field}'`,
+            target.span
+          );
+        } else if (f.type.kind === 'state_map') {
+          this.error(
+            'E_STATEMAP_REASSIGN',
+            `Cannot directly overwrite StateMap field '${objType.name}.${target.field}'; use '.set(key, val)' or '.remove(key)'`,
             target.span
           );
         } else if (!typesCompatible(f.type, valType)) {
@@ -798,7 +1187,14 @@ export class TypeChecker {
     }
 
     if (target.kind === 'IndexTarget') {
-      if (target.object.kind === 'Identifier') {
+      const isSelfWrite = isSelfRootExpr(target.object);
+      if (isSelfWrite && contractCtx && contractCtx.method.role === 'view') {
+        this.error(
+          'E_VIEW_MUTATION',
+          `Read-only 'view fn ${contractCtx.method.name}' cannot mutate contract state`,
+          target.span
+        );
+      } else if (target.object.kind === 'Identifier') {
         const rootSym = this.lookupSymbol(target.object.name, scopes);
         if (rootSym && !rootSym.mutable) {
           this.error(
@@ -808,8 +1204,8 @@ export class TypeChecker {
           );
         }
       }
-      const objType = this.inferExpr(target.object, scopes, typeParams, inAsync);
-      const idxType = this.inferExpr(target.index, scopes, typeParams, inAsync);
+      const objType = this.inferExpr(target.object, scopes, typeParams, inAsync, contractCtx);
+      const idxType = this.inferExpr(target.index, scopes, typeParams, inAsync, contractCtx);
       if (objType.kind === 'array') {
         if (!typesCompatible(T_I64, idxType)) {
           this.error(
@@ -825,7 +1221,7 @@ export class TypeChecker {
             target.span
           );
         }
-      } else if (objType.kind === 'map') {
+      } else if (objType.kind === 'map' || objType.kind === 'state_map') {
         if (!typesCompatible(objType.key, idxType)) {
           this.error(
             'E_KEY_TYPE',
@@ -848,9 +1244,10 @@ export class TypeChecker {
     expr: SemanticExpr,
     scopes: Array<Map<string, SymbolEntry>>,
     typeParams: Set<string>,
-    inAsync = false
+    inAsync = false,
+    contractCtx?: ContractCheckContext
   ): SemanticType {
-    const t = this.inferExprInner(expr, scopes, typeParams, inAsync);
+    const t = this.inferExprInner(expr, scopes, typeParams, inAsync, contractCtx);
     this.exprTypes.set(expr, t);
     return t;
   }
@@ -859,7 +1256,8 @@ export class TypeChecker {
     expr: SemanticExpr,
     scopes: Array<Map<string, SymbolEntry>>,
     typeParams: Set<string>,
-    inAsync: boolean
+    inAsync: boolean,
+    contractCtx?: ContractCheckContext
   ): SemanticType {
     switch (expr.kind) {
       case 'IntLiteral': {
@@ -891,7 +1289,7 @@ export class TypeChecker {
       }
 
       case 'UnaryExpr': {
-        const opType = this.inferExpr(expr.operand, scopes, typeParams, inAsync);
+        const opType = this.inferExpr(expr.operand, scopes, typeParams, inAsync, contractCtx);
         if (expr.op === '-') {
           if (opType.kind === 'i64' || opType.kind === 'f64' || opType.kind === 'any') {
             return opType;
@@ -917,8 +1315,8 @@ export class TypeChecker {
       }
 
       case 'BinaryExpr': {
-        const lt = this.inferExpr(expr.left, scopes, typeParams, inAsync);
-        const rt = this.inferExpr(expr.right, scopes, typeParams, inAsync);
+        const lt = this.inferExpr(expr.left, scopes, typeParams, inAsync, contractCtx);
+        const rt = this.inferExpr(expr.right, scopes, typeParams, inAsync, contractCtx);
 
         if (expr.op === '&&' || expr.op === '||') {
           if (!typesCompatible(T_BOOL, lt) || !typesCompatible(T_BOOL, rt)) {
@@ -932,7 +1330,7 @@ export class TypeChecker {
         }
 
         if (expr.op === '==' || expr.op === '!=') {
-          if (!typesCompatible(lt, rt)) {
+          if (!typesCompatible(lt, rt) && !typesCompatible(rt, lt)) {
             this.error(
               'E_EQ_TYPE_MISMATCH',
               `Cannot compare '${formatSemanticType(lt)}' and '${formatSemanticType(rt)}' with '${expr.op}'`,
@@ -991,9 +1389,9 @@ export class TypeChecker {
         if (expr.elements.length === 0) {
           return { kind: 'array', element: T_ANY };
         }
-        const firstT = this.inferExpr(expr.elements[0], scopes, typeParams, inAsync);
+        const firstT = this.inferExpr(expr.elements[0], scopes, typeParams, inAsync, contractCtx);
         for (let i = 1; i < expr.elements.length; i++) {
-          const et = this.inferExpr(expr.elements[i], scopes, typeParams, inAsync);
+          const et = this.inferExpr(expr.elements[i], scopes, typeParams, inAsync, contractCtx);
           if (!typesCompatible(firstT, et)) {
             this.error(
               'E_ARRAY_HOMOGENEITY',
@@ -1009,8 +1407,8 @@ export class TypeChecker {
         if (expr.entries.length === 0) {
           return { kind: 'map', key: T_STR, value: T_ANY };
         }
-        const kt = this.inferExpr(expr.entries[0].key, scopes, typeParams, inAsync);
-        const vt = this.inferExpr(expr.entries[0].value, scopes, typeParams, inAsync);
+        const kt = this.inferExpr(expr.entries[0].key, scopes, typeParams, inAsync, contractCtx);
+        const vt = this.inferExpr(expr.entries[0].value, scopes, typeParams, inAsync, contractCtx);
         if (!typesCompatible(T_STR, kt)) {
           this.error(
             'E_MAP_KEY_TYPE',
@@ -1019,8 +1417,8 @@ export class TypeChecker {
           );
         }
         for (let i = 1; i < expr.entries.length; i++) {
-          const ek = this.inferExpr(expr.entries[i].key, scopes, typeParams, inAsync);
-          const ev = this.inferExpr(expr.entries[i].value, scopes, typeParams, inAsync);
+          const ek = this.inferExpr(expr.entries[i].key, scopes, typeParams, inAsync, contractCtx);
+          const ev = this.inferExpr(expr.entries[i].value, scopes, typeParams, inAsync, contractCtx);
           if (!typesCompatible(kt, ek) || !typesCompatible(vt, ev)) {
             this.error(
               'E_MAP_HOMOGENEITY',
@@ -1033,8 +1431,8 @@ export class TypeChecker {
       }
 
       case 'IndexAccessExpr': {
-        const objT = this.inferExpr(expr.object, scopes, typeParams, inAsync);
-        const idxT = this.inferExpr(expr.index, scopes, typeParams, inAsync);
+        const objT = this.inferExpr(expr.object, scopes, typeParams, inAsync, contractCtx);
+        const idxT = this.inferExpr(expr.index, scopes, typeParams, inAsync, contractCtx);
         if (objT.kind === 'array') {
           if (!typesCompatible(T_I64, idxT)) {
             this.error(
@@ -1045,7 +1443,7 @@ export class TypeChecker {
           }
           return objT.element;
         }
-        if (objT.kind === 'map') {
+        if (objT.kind === 'map' || objT.kind === 'state_map') {
           if (!typesCompatible(objT.key, idxT)) {
             this.error(
               'E_KEY_TYPE',
@@ -1065,13 +1463,13 @@ export class TypeChecker {
       }
 
       case 'FieldAccessExpr': {
-        const objT = this.inferExpr(expr.object, scopes, typeParams, inAsync);
+        const objT = this.inferExpr(expr.object, scopes, typeParams, inAsync, contractCtx);
         if (objT.kind === 'struct') {
           const f = objT.fields.find((x) => x.name === expr.field);
           if (!f) {
             this.error(
               'E_UNKNOWN_FIELD',
-              `Struct '${objT.name}' has no field '${expr.field}'`,
+              `${isSelfRootExpr(expr.object) ? `Contract '${objT.name}' has no state field` : `Struct '${objT.name}' has no field`} '${expr.field}'`,
               expr.span
             );
             return T_ANY;
@@ -1098,7 +1496,7 @@ export class TypeChecker {
         }
         const provided = new Map<string, SemanticType>();
         for (const f of expr.fields) {
-          const vt = this.inferExpr(f.value, scopes, typeParams, inAsync);
+          const vt = this.inferExpr(f.value, scopes, typeParams, inAsync, contractCtx);
           provided.set(f.name, vt);
         }
 
@@ -1158,7 +1556,7 @@ export class TypeChecker {
             );
             return { kind: 'result', ok: T_ANY, err: T_ANY };
           }
-          const argT = this.inferExpr(expr.args[0], scopes, typeParams, inAsync);
+          const argT = this.inferExpr(expr.args[0], scopes, typeParams, inAsync, contractCtx);
           return expr.variantName === 'Ok'
             ? { kind: 'result', ok: argT, err: T_ANY }
             : { kind: 'result', ok: T_ANY, err: argT };
@@ -1189,7 +1587,7 @@ export class TypeChecker {
 
         const bindings = new Map<string, SemanticType>();
         for (let i = 0; i < expr.args.length; i++) {
-          const argT = this.inferExpr(expr.args[i], scopes, typeParams, inAsync);
+          const argT = this.inferExpr(expr.args[i], scopes, typeParams, inAsync, contractCtx);
           const patT = variant.payload[i];
           if (patT.kind === 'type_param') {
             bindings.set(patT.name, argT);
@@ -1205,7 +1603,159 @@ export class TypeChecker {
       }
 
       case 'CallExpr': {
-        const argTypes = expr.args.map((a) => this.inferExpr(a, scopes, typeParams, inAsync));
+        const argTypes = expr.args.map((a) => this.inferExpr(a, scopes, typeParams, inAsync, contractCtx));
+
+        // StateMap<K, V> receiver calls: receiver.get(k), receiver.set(k, v), receiver.remove(k), receiver.contains(k)
+        if (
+          (expr.callee === 'get' ||
+            expr.callee === 'set' ||
+            expr.callee === 'remove' ||
+            expr.callee === 'contains') &&
+          argTypes[0]?.kind === 'state_map'
+        ) {
+          const sm = argTypes[0];
+          if (expr.callee === 'get') {
+            if (argTypes.length !== 2) {
+              this.error('E_CALL_ARITY', `'StateMap.get' expects 1 key argument`, expr.span);
+              return sm.value;
+            }
+            if (!typesCompatible(sm.key, argTypes[1])) {
+              this.error(
+                'E_KEY_TYPE',
+                `StateMap key expects '${formatSemanticType(sm.key)}', got '${formatSemanticType(argTypes[1])}'`,
+                expr.args[1].span
+              );
+            }
+            return sm.value;
+          }
+          if (expr.callee === 'contains') {
+            if (argTypes.length !== 2) {
+              this.error('E_CALL_ARITY', `'StateMap.contains' expects 1 key argument`, expr.span);
+              return T_BOOL;
+            }
+            if (!typesCompatible(sm.key, argTypes[1])) {
+              this.error(
+                'E_KEY_TYPE',
+                `StateMap key expects '${formatSemanticType(sm.key)}', got '${formatSemanticType(argTypes[1])}'`,
+                expr.args[1].span
+              );
+            }
+            return T_BOOL;
+          }
+          if (expr.callee === 'remove') {
+            if (contractCtx && contractCtx.method.role === 'view') {
+              this.error(
+                'E_VIEW_MUTATION',
+                `Read-only 'view fn ${contractCtx.method.name}' cannot call 'StateMap.remove'`,
+                expr.span
+              );
+            }
+            if (argTypes.length !== 2) {
+              this.error('E_CALL_ARITY', `'StateMap.remove' expects 1 key argument`, expr.span);
+              return T_VOID;
+            }
+            if (!typesCompatible(sm.key, argTypes[1])) {
+              this.error(
+                'E_KEY_TYPE',
+                `StateMap key expects '${formatSemanticType(sm.key)}', got '${formatSemanticType(argTypes[1])}'`,
+                expr.args[1].span
+              );
+            }
+            return T_VOID;
+          }
+          // expr.callee === 'set'
+          if (contractCtx && contractCtx.method.role === 'view') {
+            this.error(
+              'E_VIEW_MUTATION',
+              `Read-only 'view fn ${contractCtx.method.name}' cannot call 'StateMap.set'`,
+              expr.span
+            );
+          }
+          if (argTypes.length !== 3) {
+            this.error('E_CALL_ARITY', `'StateMap.set' expects (key, value)`, expr.span);
+            return T_VOID;
+          }
+          if (!typesCompatible(sm.key, argTypes[1])) {
+            this.error(
+              'E_KEY_TYPE',
+              `StateMap key expects '${formatSemanticType(sm.key)}', got '${formatSemanticType(argTypes[1])}'`,
+              expr.args[1].span
+            );
+          }
+          if (!typesCompatible(sm.value, argTypes[2])) {
+            this.error(
+              'E_TYPE_MISMATCH',
+              `StateMap value expects '${formatSemanticType(sm.value)}', got '${formatSemanticType(argTypes[2])}'`,
+              expr.args[2].span
+            );
+          }
+          return T_VOID;
+        }
+
+        // Token primitives: token.deposit(from, amount) & token.transfer(to, amount)
+        if (expr.callee === 'token.deposit') {
+          if (contractCtx && contractCtx.method.role === 'view') {
+            this.error(
+              'E_VIEW_MUTATION',
+              `Read-only 'view fn ${contractCtx.method.name}' cannot call 'token.deposit'`,
+              expr.span
+            );
+          } else if (!contractCtx || !contractCtx.method.isPayable) {
+            this.error(
+              'E_NOT_PAYABLE',
+              `'token.deposit' can only be called inside a 'payable' entrypoint`,
+              expr.span
+            );
+          }
+          if (argTypes.length !== 2) {
+            this.error('E_CALL_ARITY', `'token.deposit' expects (signer, amount)`, expr.span);
+            return T_VOID;
+          }
+          if (argTypes[0].kind !== 'signer' && argTypes[0].kind !== 'any') {
+            this.error(
+              'E_SIGNER_FORGERY',
+              `'token.deposit' requires an authenticated 'signer' principal, got '${formatSemanticType(argTypes[0])}'`,
+              expr.args[0].span
+            );
+          }
+          if (!typesCompatible(T_I64, argTypes[1])) {
+            this.error(
+              'E_ARG_TYPE_MISMATCH',
+              `'token.deposit' amount expects 'i64', got '${formatSemanticType(argTypes[1])}'`,
+              expr.args[1].span
+            );
+          }
+          return T_VOID;
+        }
+
+        if (expr.callee === 'token.transfer') {
+          if (contractCtx && contractCtx.method.role === 'view') {
+            this.error(
+              'E_VIEW_MUTATION',
+              `Read-only 'view fn ${contractCtx.method.name}' cannot call 'token.transfer'`,
+              expr.span
+            );
+          }
+          if (argTypes.length !== 2) {
+            this.error('E_CALL_ARITY', `'token.transfer' expects (recipient, amount)`, expr.span);
+            return T_VOID;
+          }
+          if (!typesCompatible(T_ADDRESS, argTypes[0])) {
+            this.error(
+              'E_ARG_TYPE_MISMATCH',
+              `'token.transfer' recipient expects 'Address', got '${formatSemanticType(argTypes[0])}'`,
+              expr.args[0].span
+            );
+          }
+          if (!typesCompatible(T_I64, argTypes[1])) {
+            this.error(
+              'E_ARG_TYPE_MISMATCH',
+              `'token.transfer' amount expects 'i64', got '${formatSemanticType(argTypes[1])}'`,
+              expr.args[1].span
+            );
+          }
+          return T_VOID;
+        }
 
         // Built-in collection mutators: `push(arr, item)` or `arr.push(item)`
         if (expr.callee === 'push' || expr.callee === 'array.push') {
@@ -1260,8 +1810,28 @@ export class TypeChecker {
           return std.returnType;
         }
 
-        // User-defined function
-        const fnSig = this.functions.get(expr.callee);
+        // Contract-internal method call (`self.foo(...)` or `foo(...)` inside a contract)
+        let fnSig: FunctionSignature | undefined;
+        if (contractCtx) {
+          const stripped = expr.callee.startsWith('self.') ? expr.callee.slice(5) : expr.callee;
+          const mInfo = contractCtx.contract.methods.get(stripped);
+          if (mInfo) {
+            fnSig = mInfo.signature;
+            if (
+              contractCtx.method.role === 'view' &&
+              (mInfo.role === 'entry' || mInfo.role === 'init' || mInfo.mutatesState)
+            ) {
+              this.error(
+                'E_VIEW_MUTATION',
+                `Read-only 'view fn ${contractCtx.method.name}' cannot call mutating contract method '${mInfo.name}'`,
+                expr.span
+              );
+            }
+          }
+        }
+        if (!fnSig) {
+          fnSig = this.functions.get(expr.callee);
+        }
         if (!fnSig) {
           this.error('E_UNDEFINED_FN', `Call to undefined function '${expr.callee}'`, expr.span);
           return T_ANY;
@@ -1290,9 +1860,15 @@ export class TypeChecker {
           } else {
             const subExpected = substituteTypeParams(expectedP, tpBindings);
             if (!typesCompatible(subExpected, argTypes[i])) {
+              const errCode =
+                subExpected.kind === 'signer' && argTypes[i].kind !== 'signer'
+                  ? 'E_SIGNER_FORGERY'
+                  : 'E_ARG_TYPE_MISMATCH';
               this.error(
-                'E_ARG_TYPE_MISMATCH',
-                `Argument '${fnSig.params[i].name}' of '${fnSig.name}' expects '${formatSemanticType(subExpected)}', got '${formatSemanticType(argTypes[i])}'`,
+                errCode,
+                errCode === 'E_SIGNER_FORGERY'
+                  ? `Parameter '${fnSig.params[i].name}' of '${fnSig.name}' requires authenticated 'Signer<Address>', got plain '${formatSemanticType(argTypes[i])}'`
+                  : `Argument '${fnSig.params[i].name}' of '${fnSig.name}' expects '${formatSemanticType(subExpected)}', got '${formatSemanticType(argTypes[i])}'`,
                 expr.args[i].span
               );
             }
@@ -1310,11 +1886,11 @@ export class TypeChecker {
             expr.span
           );
         }
-        return this.inferExpr(expr.operand, scopes, typeParams, inAsync);
+        return this.inferExpr(expr.operand, scopes, typeParams, inAsync, contractCtx);
       }
 
       case 'TryPropagateExpr': {
-        const inner = this.inferExpr(expr.operand, scopes, typeParams, inAsync);
+        const inner = this.inferExpr(expr.operand, scopes, typeParams, inAsync, contractCtx);
         if (inner.kind === 'result') {
           return inner.ok;
         }
@@ -1386,5 +1962,191 @@ export class TypeChecker {
       file: span.file,
       hint,
     });
+  }
+}
+
+function isSelfRootExpr(expr: SemanticExpr): boolean {
+  if (expr.kind === 'Identifier') return expr.name === 'self';
+  if (expr.kind === 'FieldAccessExpr') return isSelfRootExpr(expr.object);
+  if (expr.kind === 'IndexAccessExpr') return isSelfRootExpr(expr.object);
+  return false;
+}
+
+function stmtsMutateContractState(stmts: SemanticStmt[]): boolean {
+  for (const s of stmts) {
+    switch (s.kind) {
+      case 'EmitStmt':
+        return true;
+      case 'AssignStmt':
+        if (
+          (s.target.kind === 'FieldTarget' || s.target.kind === 'IndexTarget') &&
+          isSelfRootExpr(s.target.object)
+        ) {
+          return true;
+        }
+        if (exprMutatesContractState(s.value)) return true;
+        break;
+      case 'VarStmt':
+      case 'ConstStmt':
+        if (exprMutatesContractState(s.decl.init)) return true;
+        break;
+      case 'ExprStmt':
+        if (exprMutatesContractState(s.expr)) return true;
+        break;
+      case 'IfStmt':
+        if (
+          exprMutatesContractState(s.condition) ||
+          stmtsMutateContractState(s.thenBranch) ||
+          stmtsMutateContractState(s.elseBranch)
+        ) {
+          return true;
+        }
+        break;
+      case 'WhileStmt':
+        if (exprMutatesContractState(s.condition) || stmtsMutateContractState(s.body)) return true;
+        break;
+      case 'ForInStmt':
+        if (exprMutatesContractState(s.iterable) || stmtsMutateContractState(s.body)) return true;
+        break;
+      case 'RepeatStmt':
+        if (exprMutatesContractState(s.count) || stmtsMutateContractState(s.body)) return true;
+        break;
+      case 'ReturnStmt':
+        if (s.value && exprMutatesContractState(s.value)) return true;
+        break;
+      case 'MatchStmt':
+        if (
+          exprMutatesContractState(s.subject) ||
+          s.arms.some((a) => stmtsMutateContractState(a.body))
+        ) {
+          return true;
+        }
+        break;
+      case 'CheckFailStmt':
+        if (exprMutatesContractState(s.condition) || s.args.some(exprMutatesContractState)) return true;
+        break;
+    }
+  }
+  return false;
+}
+
+function exprMutatesContractState(expr: SemanticExpr): boolean {
+  switch (expr.kind) {
+    case 'CallExpr':
+      if (expr.callee === 'token.deposit' || expr.callee === 'token.transfer') return true;
+      if (
+        (expr.callee === 'set' || expr.callee === 'remove') &&
+        expr.args[0] &&
+        isSelfRootExpr(expr.args[0])
+      ) {
+        return true;
+      }
+      return expr.args.some(exprMutatesContractState);
+    case 'UnaryExpr':
+    case 'AwaitExpr':
+    case 'TryPropagateExpr':
+      return exprMutatesContractState(expr.operand);
+    case 'BinaryExpr':
+      return exprMutatesContractState(expr.left) || exprMutatesContractState(expr.right);
+    case 'FieldAccessExpr':
+      return exprMutatesContractState(expr.object);
+    case 'IndexAccessExpr':
+      return exprMutatesContractState(expr.object) || exprMutatesContractState(expr.index);
+    case 'ArrayLiteral':
+      return expr.elements.some(exprMutatesContractState);
+    case 'MapLiteral':
+      return expr.entries.some((e) => exprMutatesContractState(e.key) || exprMutatesContractState(e.value));
+    case 'StructLiteral':
+      return expr.fields.some((f) => exprMutatesContractState(f.value));
+    case 'EnumConstructExpr':
+      return expr.args.some(exprMutatesContractState);
+    default:
+      return false;
+  }
+}
+
+function collectStmtsContractCallees(stmts: SemanticStmt[], out = new Set<string>()): Set<string> {
+  for (const s of stmts) {
+    switch (s.kind) {
+      case 'AssignStmt':
+        collectExprContractCallees(s.value, out);
+        break;
+      case 'VarStmt':
+      case 'ConstStmt':
+        collectExprContractCallees(s.decl.init, out);
+        break;
+      case 'ExprStmt':
+        collectExprContractCallees(s.expr, out);
+        break;
+      case 'IfStmt':
+        collectExprContractCallees(s.condition, out);
+        collectStmtsContractCallees(s.thenBranch, out);
+        collectStmtsContractCallees(s.elseBranch, out);
+        break;
+      case 'WhileStmt':
+        collectExprContractCallees(s.condition, out);
+        collectStmtsContractCallees(s.body, out);
+        break;
+      case 'ForInStmt':
+        collectExprContractCallees(s.iterable, out);
+        collectStmtsContractCallees(s.body, out);
+        break;
+      case 'RepeatStmt':
+        collectExprContractCallees(s.count, out);
+        collectStmtsContractCallees(s.body, out);
+        break;
+      case 'ReturnStmt':
+        if (s.value) collectExprContractCallees(s.value, out);
+        break;
+      case 'MatchStmt':
+        collectExprContractCallees(s.subject, out);
+        for (const a of s.arms) collectStmtsContractCallees(a.body, out);
+        break;
+      case 'CheckFailStmt':
+        collectExprContractCallees(s.condition, out);
+        for (const a of s.args) collectExprContractCallees(a, out);
+        break;
+    }
+  }
+  return out;
+}
+
+function collectExprContractCallees(expr: SemanticExpr, out: Set<string>): void {
+  switch (expr.kind) {
+    case 'CallExpr':
+      out.add(expr.callee.startsWith('self.') ? expr.callee.slice(5) : expr.callee);
+      for (const a of expr.args) collectExprContractCallees(a, out);
+      break;
+    case 'UnaryExpr':
+    case 'AwaitExpr':
+    case 'TryPropagateExpr':
+      collectExprContractCallees(expr.operand, out);
+      break;
+    case 'BinaryExpr':
+      collectExprContractCallees(expr.left, out);
+      collectExprContractCallees(expr.right, out);
+      break;
+    case 'FieldAccessExpr':
+      collectExprContractCallees(expr.object, out);
+      break;
+    case 'IndexAccessExpr':
+      collectExprContractCallees(expr.object, out);
+      collectExprContractCallees(expr.index, out);
+      break;
+    case 'ArrayLiteral':
+      for (const e of expr.elements) collectExprContractCallees(e, out);
+      break;
+    case 'MapLiteral':
+      for (const e of expr.entries) {
+        collectExprContractCallees(e.key, out);
+        collectExprContractCallees(e.value, out);
+      }
+      break;
+    case 'StructLiteral':
+      for (const f of expr.fields) collectExprContractCallees(f.value, out);
+      break;
+    case 'EnumConstructExpr':
+      for (const a of expr.args) collectExprContractCallees(a, out);
+      break;
   }
 }

@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { SyntaxProfile } from './core/profile.ts';
 import { migrateV0ToV1 } from './migration/v0-to-v1-migrator.ts';
 import {
+  ContractExecutionSession,
   checkManifestSource,
   compileManifestV1,
   runManifestOnRustMvm,
@@ -854,6 +855,26 @@ async function main(): Promise<void> {
         for (const d of build.diagnostics) console.error(`[${d.code}] ${d.message}`);
         process.exit(1);
       }
+      if (build.mir?.contracts && build.mir.contracts.length > 0) {
+        const contract = build.mir.contracts[0];
+        console.log(
+          `[Solana Anchor Lowering] Contract '${contract.name}' generated (${contract.methods.length} method(s), ${contract.stateFields.length} state field(s), IDL + Cargo.toml ready).`
+        );
+        const initFn = contract.methods.find((m) => m.role === 'init');
+        if (initFn && initFn.params.length === 0) {
+          const session = new ContractExecutionSession(build.mir, contract.name, {
+            grantedCapabilities: flags.allow,
+          });
+          const res = session.callMethod(initFn.name, {
+            args: [],
+            sender: 'ManifestHost11111111111111111111111111111111',
+          });
+          console.log(`[Host Contract Session] init '${initFn.name}': ${res.ok ? 'OK' : res.errorCode}`);
+        }
+        const probe = detectSolanaSbfToolchain();
+        console.log(`[Solana SBF Runtime] ${probe.details}`);
+        return;
+      }
       const parsed = parseSolanaProgramSource(source);
       if (!parsed.program) {
         console.error('Failed to parse Solana PROGRAM declaration.');
@@ -871,7 +892,43 @@ async function main(): Promise<void> {
       return;
     }
 
-    // Default: run on Rust Manifest Virtual Machine (`mvm`)
+    // Default: run on Rust Manifest Virtual Machine (`mvm`) or host ContractExecutionSession for contract-only modules
+    const checkPre = await checkManifestSource(source, {
+      profile: flags.profile,
+      entryFile: path.basename(file),
+      files: loadWorkspaceFiles(file),
+    });
+    if (
+      checkPre.ok &&
+      checkPre.mir &&
+      checkPre.mir.contracts &&
+      checkPre.mir.contracts.length > 0 &&
+      !checkPre.mir.functions.some((f) => f.name === 'main')
+    ) {
+      const contract = checkPre.mir.contracts[0];
+      const session = new ContractExecutionSession(checkPre.mir, contract.name, {
+        grantedCapabilities: flags.allow,
+      });
+      console.log(
+        `Initialized ContractExecutionSession for '${contract.name}' (methods: ${contract.methods
+          .map((m) => `${m.role}:${m.name}`)
+          .join(', ')})`
+      );
+      const zeroArgInit = contract.methods.find((m) => m.role === 'init' && m.params.length === 0);
+      if (zeroArgInit) {
+        const initRes = session.callMethod(zeroArgInit.name, {
+          args: [],
+          sender: '0x0000000000000000000000000000000000000001',
+        });
+        if (!initRes.ok) {
+          console.error(`Contract init failed: ${initRes.error || initRes.errorCode}`);
+          process.exit(1);
+        }
+        console.log(`Executed init '${zeroArgInit.name}' cleanly.`);
+      }
+      return;
+    }
+
     const runRes = await runManifestOnRustMvm(source, {
       profile: flags.profile,
       entryFile: path.basename(file),

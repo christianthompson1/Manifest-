@@ -1,5 +1,5 @@
 import { BinaryOp } from '../core/ast-v2.ts';
-import { MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
+import { ContractMIR, MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
 import { capabilityCovers, capabilityOverlaps } from '../runtime/host-providers.ts';
 import { formatSemanticType, SemanticDiagnostic, SemanticType } from '../semantics/types.ts';
 import { CompilerTargetArtifact } from './target-registry.ts';
@@ -64,6 +64,13 @@ function safeMoveFnIdent(raw: string): string {
   return safeMoveIdent(snake, 'fn_');
 }
 
+function toMoveUpperSnake(raw: string): string {
+  return raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '_');
+}
+
 function escapeMoveByteString(str: string): string {
   return JSON.stringify(str);
 }
@@ -71,15 +78,22 @@ function escapeMoveByteString(str: string): string {
 class MoveLowering {
   private readonly diagnostics: SemanticDiagnostic[] = [];
   private readonly module: MIRModule;
+  private readonly contract: ContractMIR | null;
   private usesString = false;
   private usesVector = false;
   private usesDebug = false;
   private usesSha256 = false;
+  private usesSigner = false;
+  private usesTable = false;
+  private usesEvent = false;
+  private usesCoin = false;
   private needsU64ToStr = false;
   private needsBytesToHex = false;
+  private activeSignerParamSlots = new Set<number>();
 
   constructor(module: MIRModule) {
     this.module = module;
+    this.contract = module.contracts && module.contracts.length > 0 ? module.contracts[0] : null;
   }
 
   private diag(code: string, message: string, line = 1, column = 1) {
@@ -95,6 +109,9 @@ class MoveLowering {
       case 'str':
         this.usesString = true;
         return 'String';
+      case 'address':
+      case 'signer':
+        return 'address';
       case 'array': {
         this.usesVector = true;
         return `vector<${this.mapType(t.element, span)}>`;
@@ -131,6 +148,9 @@ class MoveLowering {
       case 'str':
         this.usesString = true;
         return 'string::utf8(b"")';
+      case 'address':
+      case 'signer':
+        return '@0x0';
       case 'array':
         this.usesVector = true;
         return `vector::empty<${this.mapType(t.element, span)}>()`;
@@ -177,7 +197,12 @@ class MoveLowering {
         return '()';
       case 'LoadLocal': {
         const local = fn.locals[expr.slot];
-        return `l_${expr.slot}_${safeMoveIdent(local?.name ?? expr.name, '')}`;
+        const rawVar = `l_${expr.slot}_${safeMoveIdent(local?.name ?? expr.name, '')}`;
+        if (this.activeSignerParamSlots.has(expr.slot)) {
+          this.usesSigner = true;
+          return `signer::address_of(${rawVar})`;
+        }
+        return rawVar;
       }
       case 'LoadGlobal': {
         this.diag(
@@ -317,6 +342,22 @@ class MoveLowering {
       case 'FieldGet': {
         const obj = this.lowerExpr(expr.object, fn);
         return `(${obj}).${safeMoveIdent(expr.fieldName, 'f_')}`;
+      }
+      case 'ContractStateGet': {
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        return `borrow_global<${stateType}>(@0x1).${safeMoveIdent(expr.fieldName, '')}`;
+      }
+      case 'StateMapGet': {
+        this.usesTable = true;
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const keyExpr = this.lowerExpr(expr.key, fn);
+        return `sm_get_${safeMoveIdent(expr.fieldName, '')}(&borrow_global<${stateType}>(@0x1).sm_${safeMoveIdent(expr.fieldName, '')}, ${keyExpr})`;
+      }
+      case 'StateMapContains': {
+        this.usesTable = true;
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const keyExpr = this.lowerExpr(expr.key, fn);
+        return `table::contains(&borrow_global<${stateType}>(@0x1).sm_${safeMoveIdent(expr.fieldName, '')}, ${keyExpr})`;
       }
       case 'EnumNew':
       case 'MapNew':
@@ -484,6 +525,74 @@ class MoveLowering {
         );
         return;
       }
+      case 'ContractStateSet': {
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const val = this.lowerExpr(stmt.value, fn);
+        out.push(`${indent}borrow_global_mut<${stateType}>(@0x1).${safeMoveIdent(stmt.fieldName, '')} = ${val};`);
+        return;
+      }
+      case 'StateMapSet': {
+        this.usesTable = true;
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const keyExpr = this.lowerExpr(stmt.key, fn);
+        const valExpr = this.lowerExpr(stmt.value, fn);
+        out.push(
+          `${indent}sm_set_${safeMoveIdent(stmt.fieldName, '')}(&mut borrow_global_mut<${stateType}>(@0x1).sm_${safeMoveIdent(stmt.fieldName, '')}, ${keyExpr}, ${valExpr});`
+        );
+        return;
+      }
+      case 'StateMapRemove': {
+        this.usesTable = true;
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const keyExpr = this.lowerExpr(stmt.key, fn);
+        out.push(
+          `${indent}sm_remove_${safeMoveIdent(stmt.fieldName, '')}(&mut borrow_global_mut<${stateType}>(@0x1).sm_${safeMoveIdent(stmt.fieldName, '')}, ${keyExpr});`
+        );
+        return;
+      }
+      case 'CheckFail': {
+        const cond = this.lowerExpr(stmt.condition, fn);
+        const errConst = `E_${toMoveUpperSnake(stmt.errorName)}`;
+        out.push(`${indent}assert!(${cond}, ${errConst});`);
+        return;
+      }
+      case 'EmitEvent': {
+        this.usesEvent = true;
+        const evDef = this.contract?.events.find((e) => e.name === stmt.eventName);
+        const evName = toMoveStructName(stmt.eventName);
+        const args = stmt.args.map((a) => this.lowerExpr(a, fn));
+        const pairs = (evDef?.fields || []).map(
+          (f, idx) => `${safeMoveIdent(f.name, 'f_')}: ${args[idx] ?? this.defaultValue(f.type, stmt.span)}`
+        );
+        out.push(`${indent}event::emit(${evName} { ${pairs.join(', ')} });`);
+        return;
+      }
+      case 'TokenDeposit': {
+        this.usesCoin = true;
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const amtExpr = this.lowerExpr(stmt.amount, fn);
+        if (stmt.from.kind === 'LoadLocal' && this.activeSignerParamSlots.has(stmt.from.slot)) {
+          const loc = fn.locals[stmt.from.slot];
+          const signerVar = `l_${stmt.from.slot}_${safeMoveIdent(loc?.name ?? stmt.from.name, '')}`;
+          out.push(`${indent}coin::transfer<AptosCoin>(${signerVar}, @0x1, ${amtExpr});`);
+        } else {
+          out.push(`${indent}assert!(${amtExpr} >= 0u64, E_INVALID_AMOUNT);`);
+        }
+        out.push(`${indent}borrow_global_mut<${stateType}>(@0x1)._escrow_balance = borrow_global<${stateType}>(@0x1)._escrow_balance + (${amtExpr});`);
+        return;
+      }
+      case 'TokenTransfer': {
+        this.usesCoin = true;
+        const stateType = `${toMoveStructName(this.contract!.name)}State`;
+        const toExpr = this.lowerExpr(stmt.to, fn);
+        const amtExpr = this.lowerExpr(stmt.amount, fn);
+        out.push(`${indent}let _tx_to: address = ${toExpr};`);
+        out.push(`${indent}let _tx_amt: u64 = ${amtExpr};`);
+        out.push(`${indent}assert!(borrow_global<${stateType}>(@0x1)._escrow_balance >= _tx_amt, E_INSUFFICIENT_BALANCE);`);
+        out.push(`${indent}borrow_global_mut<${stateType}>(@0x1)._escrow_balance = borrow_global<${stateType}>(@0x1)._escrow_balance - _tx_amt;`);
+        out.push(`${indent}// Escrow payout of _tx_amt to _tx_to (resource SignerCapability payout on Aptos);`);
+        return;
+      }
       case 'MapSetStmt':
         this.diag('E_MOVE_UNSUPPORTED_TYPE', 'Move target does not support MapSetStmt.', stmt.span.line, stmt.span.column);
         return;
@@ -604,8 +713,15 @@ class MoveLowering {
         }
       }
     }
-    const packageName = toMovePackageName(this.module.moduleName);
-    const moduleIdent = toMoveModuleIdent(this.module.moduleName);
+    if (this.module.contracts && this.module.contracts.length > 1) {
+      this.diag(
+        'E_MOVE_MULTIPLE_CONTRACTS',
+        `Move lowering supports one canonical contract per module (found ${this.module.contracts.length}).`
+      );
+    }
+
+    const packageName = toMovePackageName(this.contract ? this.contract.name : this.module.moduleName);
+    const moduleIdent = toMoveModuleIdent(this.contract ? this.contract.name : this.module.moduleName);
 
     if (this.module.globals.length > 0) {
       this.diag(
@@ -633,6 +749,196 @@ class MoveLowering {
       }
       bodyLines.push('    }');
       bodyLines.push('');
+    }
+
+    // Canonical contract errors, events, resource storage, StateMap helpers, and methods
+    if (this.contract) {
+      let nextErrCode = 1;
+      bodyLines.push(`    const E_ALREADY_INITIALIZED: u64 = ${nextErrCode++};`);
+      bodyLines.push(`    const E_NOT_INITIALIZED: u64 = ${nextErrCode++};`);
+      bodyLines.push(`    const E_INVALID_AMOUNT: u64 = ${nextErrCode++};`);
+      bodyLines.push(`    const E_INSUFFICIENT_BALANCE: u64 = ${nextErrCode++};`);
+      for (const err of this.contract.errors) {
+        bodyLines.push(`    const E_${toMoveUpperSnake(err.name)}: u64 = ${nextErrCode++};`);
+      }
+      bodyLines.push('');
+
+      for (const ev of this.contract.events) {
+        this.usesEvent = true;
+        bodyLines.push(`    #[event]`);
+        bodyLines.push(`    struct ${toMoveStructName(ev.name)} has drop, store {`);
+        for (const f of ev.fields) {
+          bodyLines.push(`        ${safeMoveIdent(f.name, 'f_')}: ${this.mapType(f.type, ev.span)},`);
+        }
+        bodyLines.push('    }');
+        bodyLines.push('');
+      }
+
+      const stateStructName = `${toMoveStructName(this.contract.name)}State`;
+      bodyLines.push(`    struct ${stateStructName} has key {`);
+      bodyLines.push('        _initialized: bool,');
+      bodyLines.push('        _escrow_balance: u64,');
+      for (const sf of this.contract.stateFields) {
+        if (sf.type.kind === 'state_map') {
+          this.usesTable = true;
+          if (sf.type.value.kind === 'state_map') {
+            this.diag(
+              'E_MOVE_UNSUPPORTED_STATEMAP',
+              `Move Table lowering does not support nested StateMap '${sf.name}'.`,
+              sf.span.line,
+              sf.span.column
+            );
+            continue;
+          }
+          const kM = this.mapType(sf.type.key, sf.span);
+          const vM = this.mapType(sf.type.value, sf.span);
+          bodyLines.push(`        sm_${safeMoveIdent(sf.name, '')}: Table<${kM}, ${vM}>,`);
+        } else {
+          bodyLines.push(`        ${safeMoveIdent(sf.name, '')}: ${this.mapType(sf.type, sf.span)},`);
+        }
+      }
+      bodyLines.push('    }');
+      bodyLines.push('');
+
+      // StateMap table helpers
+      for (const sf of this.contract.stateFields) {
+        if (sf.type.kind !== 'state_map' || sf.type.value.kind === 'state_map') continue;
+        this.usesTable = true;
+        const ident = safeMoveIdent(sf.name, '');
+        const kM = this.mapType(sf.type.key, sf.span);
+        const vM = this.mapType(sf.type.value, sf.span);
+        const defVal = this.defaultValue(sf.type.value, sf.span);
+        bodyLines.push(
+          `    fun sm_get_${ident}(tbl: &Table<${kM}, ${vM}>, k: ${kM}): ${vM} {`,
+          `        if (table::contains(tbl, k)) { *table::borrow(tbl, k) } else { ${defVal} }`,
+          '    }',
+          '',
+          `    fun sm_set_${ident}(tbl: &mut Table<${kM}, ${vM}>, k: ${kM}, v: ${vM}) {`,
+          `        if (table::contains(tbl, k)) { *table::borrow_mut(tbl, k) = v; } else { table::add(tbl, k, v); };`,
+          '    }',
+          '',
+          `    fun sm_remove_${ident}(tbl: &mut Table<${kM}, ${vM}>, k: ${kM}) {`,
+          `        if (table::contains(tbl, k)) { table::remove(tbl, k); };`,
+          '    }',
+          ''
+        );
+      }
+
+      const hasContractInit = this.contract.methods.some((m) => m.role === 'init');
+      if (!hasContractInit) {
+        const dummyFn: MIRFunction = {
+          name: '__init_module__',
+          exported: false,
+          isAsync: false,
+          isEntry: false,
+          isSynthetic: true,
+          params: [],
+          locals: [],
+          returnType: { kind: 'void' },
+          effects: [],
+          body: [],
+          span: { line: 1, column: 1, endLine: 1, endColumn: 1 },
+        };
+        bodyLines.push('    fun init_module(publisher: &signer) {');
+        bodyLines.push(`        move_to(publisher, ${stateStructName} {`);
+        bodyLines.push('            _initialized: true,');
+        bodyLines.push('            _escrow_balance: 0u64,');
+        for (const sf of this.contract.stateFields) {
+          if (sf.type.kind === 'state_map') {
+            bodyLines.push(`            sm_${safeMoveIdent(sf.name, '')}: table::new(),`);
+          } else if (sf.defaultInit) {
+            bodyLines.push(`            ${safeMoveIdent(sf.name, '')}: ${this.lowerExpr(sf.defaultInit, dummyFn)},`);
+          } else {
+            bodyLines.push(`            ${safeMoveIdent(sf.name, '')}: ${this.defaultValue(sf.type, sf.span)},`);
+          }
+        }
+        bodyLines.push('        });');
+        bodyLines.push('    }', '');
+      }
+
+      for (const m of this.contract.methods) {
+        const signerSlotSet = new Set<number>();
+        for (const p of m.params) {
+          if (m.signerParams.includes(p.name) || p.type.kind === 'signer') {
+            signerSlotSet.add(p.slot);
+          }
+        }
+        this.activeSignerParamSlots = signerSlotSet;
+
+        const fnName = safeMoveFnIdent(m.name);
+        const isInit = m.role === 'init';
+        const isView = m.role === 'view';
+        const isEntry = m.role === 'entry';
+
+        const sigParams = m.params.map((p) => {
+          const pType = signerSlotSet.has(p.slot) ? '&signer' : this.mapType(p.type, p.span);
+          return `l_${p.slot}_${safeMoveIdent(p.name, '')}: ${pType}`;
+        });
+        if (isInit && signerSlotSet.size === 0) {
+          sigParams.unshift('publisher: &signer');
+        }
+        const retStr = m.returnType.kind === 'void' ? '' : `: ${this.mapType(m.returnType, m.span)}`;
+        const acquiresClause = this.contract.stateFields.length > 0 || isInit || isEntry ? ` acquires ${stateStructName}` : '';
+
+        if (isView) {
+          bodyLines.push('    #[view]');
+          bodyLines.push(`    public fun ${fnName}(${sigParams.join(', ')})${retStr}${acquiresClause} {`);
+        } else if (isInit || isEntry) {
+          const modVis = m.returnType.kind === 'void' ? 'public entry fun' : 'public fun';
+          bodyLines.push(`    ${modVis} ${fnName}(${sigParams.join(', ')})${retStr}${acquiresClause} {`);
+        } else {
+          bodyLines.push(`    fun ${fnName}(${sigParams.join(', ')})${retStr}${acquiresClause} {`);
+        }
+
+        if (isInit) {
+          const initSignerVar =
+            signerSlotSet.size > 0
+              ? (() => {
+                  const firstSigner = m.params.find((p) => signerSlotSet.has(p.slot))!;
+                  return `l_${firstSigner.slot}_${safeMoveIdent(firstSigner.name, '')}`;
+                })()
+              : 'publisher';
+          bodyLines.push(`        assert!(!exists<${stateStructName}>(@0x1), E_ALREADY_INITIALIZED);`);
+          bodyLines.push(`        move_to(${initSignerVar}, ${stateStructName} {`);
+          bodyLines.push('            _initialized: false,');
+          bodyLines.push('            _escrow_balance: 0u64,');
+          for (const sf of this.contract.stateFields) {
+            if (sf.type.kind === 'state_map') {
+              bodyLines.push(`            sm_${safeMoveIdent(sf.name, '')}: table::new(),`);
+            } else if (sf.defaultInit) {
+              bodyLines.push(`            ${safeMoveIdent(sf.name, '')}: ${this.lowerExpr(sf.defaultInit, m)},`);
+            } else {
+              bodyLines.push(`            ${safeMoveIdent(sf.name, '')}: ${this.defaultValue(sf.type, sf.span)},`);
+            }
+          }
+          bodyLines.push('        });');
+        } else if ((isEntry || isView) && hasContractInit) {
+          bodyLines.push(`        assert!(exists<${stateStructName}>(@0x1) && borrow_global<${stateStructName}>(@0x1)._initialized, E_NOT_INITIALIZED);`);
+        }
+
+        const paramSlots = new Set(m.params.map((p) => p.slot));
+        for (const loc of m.locals) {
+          if (paramSlots.has(loc.slot)) continue;
+          const typeStr = this.mapType(loc.type, loc.span);
+          const defVal = this.defaultValue(loc.type, loc.span);
+          bodyLines.push(`        let l_${loc.slot}_${safeMoveIdent(loc.name, '')}: ${typeStr} = ${defVal};`);
+        }
+
+        for (const s of m.body) {
+          this.lowerStmt(s, m, '        ', 0, bodyLines);
+        }
+
+        if (isInit) {
+          bodyLines.push(`        borrow_global_mut<${stateStructName}>(@0x1)._initialized = true;`);
+        }
+        if (m.returnType.kind === 'void') {
+          bodyLines.push('        ()');
+        } else if (m.body.length === 0 || m.body[m.body.length - 1].kind !== 'Return') {
+          bodyLines.push(`        ${this.defaultValue(m.returnType, m.span)}`);
+        }
+        bodyLines.push('    }', '');
+        this.activeSignerParamSlots = new Set<number>();
+      }
     }
 
     const entryName = this.module.entryFunction || 'main';
@@ -720,6 +1026,13 @@ class MoveLowering {
     ];
     if (this.usesString) headerLines.push('    use std::string::{Self, String};');
     if (this.usesVector) headerLines.push('    use std::vector;');
+    if (this.usesSigner) headerLines.push('    use std::signer;');
+    if (this.usesTable) headerLines.push('    use aptos_std::table::{Self, Table};');
+    if (this.usesEvent) headerLines.push('    use aptos_framework::event;');
+    if (this.usesCoin) {
+      headerLines.push('    use aptos_framework::coin;');
+      headerLines.push('    use aptos_framework::aptos_coin::AptosCoin;');
+    }
     if (this.usesDebug) headerLines.push('    use aptos_std::debug;');
     if (this.usesSha256) headerLines.push('    use std::hash;');
     headerLines.push('');

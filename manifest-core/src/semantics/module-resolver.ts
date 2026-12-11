@@ -1,6 +1,7 @@
 import {
   AssignTarget,
   ConstDecl,
+  ContractDecl,
   EnumDecl,
   FnDecl,
   MatchPattern,
@@ -118,6 +119,12 @@ class ScopedAstRenamer {
       case 'ArrayType':
         return { ...t, elementType: this.rewriteType(t.elementType) };
       case 'MapType':
+        return {
+          ...t,
+          keyType: this.rewriteType(t.keyType),
+          valueType: this.rewriteType(t.valueType),
+        };
+      case 'StateMapType':
         return {
           ...t,
           keyType: this.rewriteType(t.keyType),
@@ -327,6 +334,15 @@ class ScopedAstRenamer {
         this.popScope();
         return { ...stmt, tryBody, catchBody };
       }
+      case 'EmitStmt':
+        return { ...stmt, args: stmt.args.map((a) => this.rewriteExpr(a)) };
+      case 'CheckFailStmt':
+        return {
+          ...stmt,
+          condition: this.rewriteExpr(stmt.condition),
+          args: stmt.args.map((a) => this.rewriteExpr(a)),
+          messageExpr: stmt.messageExpr ? this.rewriteExpr(stmt.messageExpr) : undefined,
+        };
       default:
         return stmt;
     }
@@ -346,6 +362,34 @@ class ScopedAstRenamer {
       body,
       exported: keepExported,
     };
+  }
+
+  public rewriteContract(contract: ContractDecl): ContractDecl {
+    const methodNames = contract.methods.map((m) => m.name);
+    this.pushScope(methodNames);
+    const stateFields = contract.stateFields.map((sf) => ({
+      ...sf,
+      type: this.rewriteType(sf.type),
+      init: sf.init ? this.rewriteExpr(sf.init) : undefined,
+    }));
+    const errors = contract.errors.map((e) => ({
+      ...e,
+      fields: e.fields.map((f) => ({ ...f, type: this.rewriteType(f.type) })),
+    }));
+    const events = contract.events.map((ev) => ({
+      ...ev,
+      fields: ev.fields.map((f) => ({ ...f, type: this.rewriteType(f.type) })),
+    }));
+    const methods = contract.methods.map((m) => {
+      this.pushScope(m.params.map((p) => p.name));
+      const params = m.params.map((p) => ({ ...p, type: this.rewriteType(p.type) }));
+      const returnType = this.rewriteType(m.returnType);
+      const body = this.rewriteBlockStmts(m.body, false);
+      this.popScope();
+      return { ...m, params, returnType, body };
+    });
+    this.popScope();
+    return { ...contract, stateFields, errors, events, methods };
   }
 }
 
@@ -766,6 +810,7 @@ export function resolveModuleGraph(
     },
     structs: mergedStructs,
     enums: mergedEnums,
+    contracts: (entryMod.contracts || []).map((c) => entryRenamer.rewriteContract(c)),
     constants: mergedConstants,
     globals: mergedGlobals,
     functions: mergedFunctions,

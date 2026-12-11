@@ -1,5 +1,6 @@
 import {
   CommentNode,
+  ContractDecl,
   MatchPattern,
   SemanticExpr,
   SemanticModule,
@@ -126,6 +127,7 @@ function computeTopLevelWindows(mod: SemanticModule): WeakMap<object, number> {
   for (const st of mod.structs) anchors.push({ obj: st, start: st.span.line, end: st.span.endLine });
   for (const en of mod.enums) anchors.push({ obj: en, start: en.span.line, end: en.span.endLine });
   for (const tr of mod.traits || []) anchors.push({ obj: tr, start: tr.span.line, end: tr.span.endLine });
+  for (const ctNode of mod.contracts || []) anchors.push({ obj: ctNode, start: ctNode.span.line, end: ctNode.span.endLine });
   for (const c of mod.constants) anchors.push({ obj: c, start: c.span.line, end: c.span.endLine });
   for (const fn of mod.functions) anchors.push({ obj: fn, start: fn.span.line, end: fn.span.endLine });
   for (const s of mod.topLevelStmts) anchors.push({ obj: s, start: s.span.line, end: s.span.endLine });
@@ -305,6 +307,10 @@ export function printSemanticModule(mod: SemanticModule, targetProfile: SyntaxPr
     lines.push('');
   }
 
+  for (const cDecl of mod.contracts || []) {
+    printContract(cDecl, pro, ct, prevEndByNode.get(cDecl) ?? 0, lines);
+  }
+
   for (const c of mod.constants) {
     ct.consumeWindow(prevEndByNode.get(c) ?? 0, c.span.line, '', lines, pro);
     const exp = c.exported ? (pro ? 'export ' : 'EXPORT ') : '';
@@ -368,9 +374,95 @@ export function formatTypeNode(t: TypeNode, pro = true): string {
   return printType(t, pro);
 }
 
+function printContract(
+  c: ContractDecl,
+  pro: boolean,
+  ct: CommentTracker,
+  prevEnd: number,
+  lines: string[]
+): void {
+  ct.consumeWindow(prevEnd, c.span.line, '', lines, pro);
+  const exp = c.exported ? (pro ? 'export ' : 'EXPORT ') : '';
+  const openTrail = ct.consumeTrailing(c.span.line, pro);
+  lines.push(pro ? `${exp}contract ${c.name} {${openTrail}` : `${exp}CONTRACT ${c.name}${openTrail}`);
+
+  if (c.stateFields.length > 0) {
+    lines.push(pro ? '    state {' : '    STATE');
+    for (const f of c.stateFields) {
+      const fTrail = ct.consumeTrailing(f.span.endLine, pro);
+      const initStr = f.init ? ` = ${printExpr(f.init, pro, false)}` : '';
+      lines.push(
+        pro
+          ? `        ${f.name}: ${printType(f.type, pro)}${initStr};${fTrail}`
+          : `        ${f.name}: ${printType(f.type, pro)}${initStr}${fTrail}`
+      );
+    }
+    lines.push(pro ? '    }' : '    END');
+    lines.push('');
+  }
+
+  for (const err of c.errors) {
+    const fStr = err.fields.map((f) => `${f.name}: ${printType(f.type, pro)}`).join(', ');
+    const eTrail = ct.consumeTrailing(err.span.endLine, pro);
+    lines.push(pro ? `    error ${err.name}(${fStr});${eTrail}` : `    ERROR ${err.name}(${fStr})${eTrail}`);
+  }
+  if (c.errors.length > 0) lines.push('');
+
+  for (const ev of c.events) {
+    const fStr = ev.fields.map((f) => `${f.name}: ${printType(f.type, pro)}`).join(', ');
+    const evTrail = ct.consumeTrailing(ev.span.endLine, pro);
+    lines.push(pro ? `    event ${ev.name}(${fStr});${evTrail}` : `    EVENT ${ev.name}(${fStr})${evTrail}`);
+  }
+  if (c.events.length > 0) lines.push('');
+
+  for (const m of c.methods) {
+    const pay = m.isPayable ? (pro ? 'payable ' : 'PAYABLE ') : '';
+    const roleKw =
+      m.role === 'init'
+        ? pro ? 'init ' : 'INIT '
+        : m.role === 'entry'
+          ? pro ? 'entry ' : 'ENTRY '
+          : m.role === 'view'
+            ? pro ? 'view ' : 'VIEW '
+            : '';
+    const params = m.params
+      .map((p) => `${p.isSigner ? (pro ? 'signer ' : 'SIGNER ') : ''}${p.name}: ${printType(p.type, pro)}`)
+      .join(', ');
+    const ret =
+      m.returnType.kind === 'PrimitiveType' && m.returnType.name === 'void'
+        ? ''
+        : pro
+          ? ` -> ${printType(m.returnType, pro)}`
+          : ` RETURNS ${printType(m.returnType, pro)}`;
+    const eff =
+      m.effects.length > 0
+        ? pro
+          ? ` effects(${m.effects.join(', ')})`
+          : ` EFFECTS ${m.effects.join(', ')}`
+        : m.hasExplicitEffects && m.effects.length === 0
+          ? pro ? ' pure' : ' PURE'
+          : '';
+    const mOpenTrail = ct.consumeTrailing(m.span.line, pro);
+    if (pro) {
+      lines.push(`    ${pay}${roleKw}fn ${m.name}(${params})${ret}${eff} {${mOpenTrail}`);
+      printBlockStmts(m.body, m.span.line, m.span.endLine, pro, 2, lines, ct);
+      lines.push(`    }${ct.consumeTrailing(m.span.endLine, pro)}`);
+    } else {
+      lines.push(`    ${pay}${roleKw}FUNCTION ${m.name}(${params})${ret}${eff}${mOpenTrail}`);
+      printBlockStmts(m.body, m.span.line, m.span.endLine, pro, 2, lines, ct);
+      lines.push(`    END${ct.consumeTrailing(m.span.endLine, pro)}`);
+    }
+    lines.push('');
+  }
+
+  lines.push((pro ? '}' : 'END') + ct.consumeTrailing(c.span.endLine, pro));
+  lines.push('');
+}
+
 function printType(t: TypeNode, pro: boolean): string {
   switch (t.kind) {
     case 'PrimitiveType':
+      if (t.name === 'address') return 'Address';
       if (pro) return t.name;
       switch (t.name) {
         case 'i64':
@@ -390,6 +482,8 @@ function printType(t: TypeNode, pro: boolean): string {
       return `${pro ? 'Array' : 'List'}<${printType(t.elementType, pro)}>`;
     case 'MapType':
       return `Map<${printType(t.keyType, pro)}, ${printType(t.valueType, pro)}>`;
+    case 'StateMapType':
+      return `StateMap<${printType(t.keyType, pro)}, ${printType(t.valueType, pro)}>`;
     case 'ResultType':
       return `Result<${printType(t.okType, pro)}, ${printType(t.errType, pro)}>`;
     case 'NamedType':
@@ -649,6 +743,29 @@ function printStmt(
       }
       break;
     }
+    case 'EmitStmt': {
+      const argsStr = stmt.args.map((a) => printExpr(a, pro, false)).join(', ');
+      const trail = trailAt(stmt.span.endLine);
+      out.push(
+        pro
+          ? `${pad}emit ${stmt.eventName}(${argsStr});${trail}`
+          : `${pad}EMIT ${stmt.eventName}(${argsStr})${trail}`
+      );
+      break;
+    }
+    case 'CheckFailStmt': {
+      const condStr = printExpr(stmt.condition, pro, false);
+      const errStr = stmt.messageExpr
+        ? printExpr(stmt.messageExpr, pro, false)
+        : `${stmt.errorName}(${stmt.args.map((a) => printExpr(a, pro, false)).join(', ')})`;
+      const trail = trailAt(stmt.span.endLine);
+      out.push(
+        pro
+          ? `${pad}check ${condStr} else fail ${errStr};${trail}`
+          : `${pad}CHECK ${condStr} ELSE FAIL ${errStr}${trail}`
+      );
+      break;
+    }
   }
 }
 
@@ -723,6 +840,15 @@ export function printExpr(e: SemanticExpr, pro: boolean, inHeader = false): stri
       return `${leftStr} ${op} ${rightStr}`;
     }
     case 'CallExpr':
+      if (
+        (e.callee === 'get' || e.callee === 'set' || e.callee === 'contains' || e.callee === 'remove') &&
+        e.args.length >= 1 &&
+        e.args[0].kind === 'FieldAccessExpr' &&
+        e.args[0].object.kind === 'Identifier' &&
+        e.args[0].object.name === 'self'
+      ) {
+        return `${printExpr(e.args[0], pro, false)}.${e.callee}(${e.args.slice(1).map((a) => printExpr(a, pro, false)).join(', ')})`;
+      }
       return `${e.callee}(${e.args.map((a) => printExpr(a, pro, false)).join(', ')})`;
     case 'FieldAccessExpr': {
       const obj = printExprWithParens(e.object, needsParensForPostfix(e.object), pro, inHeader);

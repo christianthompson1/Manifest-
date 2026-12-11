@@ -285,15 +285,15 @@ External host operations are represented explicitly in `.mbc` bytecode via the `
 ## 24. Domain Profiles (Web, Backend, Systems, Smart Contracts)
 
 - **General-Purpose / Backend / CLI / Data**: Standard `module` / `MODULE` compiled to `.mbc` (Rust MVM), `.wasm`, Native Rust, or Web JS.
-- **Declarative Web UI Extension (`APP` / `PAGE`)**: Beginner-profile reactive UI DSL preserved for browser applications (`web-js` target).
-- **Solana Smart-Contract Extension (`PROGRAM` / `ACCOUNT` / `INSTRUCTION`)**: Compiles to Anchor Rust (`lib.rs`) + IDL JSON (`idl.json`) with local account/invariant simulation (`solana-sbf` target).
+- **Unified Chain-Neutral Smart Contracts (`contract` / `CONTRACT`)**: Canonical first-class contracts inside `SemanticModule` (`ContractDecl` -> `ContractMIR`) with `state`, `StateMap<K, V>`, `error`, `event`/`emit`, `init`, `entry`, `payable entry`, `view`, `Signer<Address>`, `token.deposit`/`token.transfer`, and `check ... else fail`, lowering across `mvm`, `evm-solidity`, `solana-sbf`, `move`, and `ton-tact`. Full normative details are in [`CONTRACT_SPEC.md`](./CONTRACT_SPEC.md).
+- **Solana Legacy Domain Extension (`PROGRAM` / `ACCOUNT` / `INSTRUCTION`)**: Retained for backward compatibility (`solana-sbf` target) and translatable to canonical `contract`/`CONTRACT` syntax via `migrateSolanaProgramToContract()`.
 
 ---
 
 ## 25. Versioning & Compatibility Policy
 
 - **Language & Bytecode Version**: `1.0` (`.mbc` header `major = 1, minor = 0`).
-- **Backward Compatibility**: Existing v0.1–v0.4 `.manifest` programs (`APP`, `PAGE`, `ACTION`, `PROGRAM`) continue to parse, validate, compile, and pass all regression tests unchanged.
+- **Backward Compatibility**: Standalone Solana `PROGRAM` declarations continue to parse and compile on `solana-sbf`; v0.x UI `APP`/`PAGE`/`STATE`/`ACTION` syntax is rejected with `E_LEGACY_V0_REMOVED` unless explicitly migrated via `manifest migrate` (`migrateV0ToV1()`).
 
 ---
 

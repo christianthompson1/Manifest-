@@ -70,9 +70,22 @@ export function optimizeMIR(input: MIRModule): OptimizationResult {
   }
   optFunctions = keptFunctions;
 
+  const optContracts = (input.contracts || []).map((c) => ({
+    ...c,
+    stateFields: c.stateFields.map((sf) => ({
+      ...sf,
+      defaultInit: sf.defaultInit ? optimizeExpr(sf.defaultInit, stats) : undefined,
+    })),
+    methods: c.methods.map((m) => ({
+      ...m,
+      ...optimizeFunction(m, stats, warnings),
+    })),
+  }));
+
   return {
     module: {
       ...input,
+      contracts: optContracts,
       globals: optGlobals,
       functions: optFunctions,
     },
@@ -166,6 +179,50 @@ function optimizeBlock(
           ...stmt,
           object: optimizeExpr(stmt.object, stats),
           value: optimizeExpr(stmt.value, stats),
+        });
+        break;
+      }
+      case 'ContractStateSet': {
+        out.push({ ...stmt, value: optimizeExpr(stmt.value, stats) });
+        break;
+      }
+      case 'StateMapSet': {
+        out.push({
+          ...stmt,
+          key: optimizeExpr(stmt.key, stats),
+          value: optimizeExpr(stmt.value, stats),
+        });
+        break;
+      }
+      case 'StateMapRemove': {
+        out.push({ ...stmt, key: optimizeExpr(stmt.key, stats) });
+        break;
+      }
+      case 'EmitEvent': {
+        out.push({ ...stmt, args: stmt.args.map((a) => optimizeExpr(a, stats)) });
+        break;
+      }
+      case 'CheckFail': {
+        out.push({
+          ...stmt,
+          condition: optimizeExpr(stmt.condition, stats),
+          args: stmt.args.map((a) => optimizeExpr(a, stats)),
+        });
+        break;
+      }
+      case 'TokenDeposit': {
+        out.push({
+          ...stmt,
+          from: optimizeExpr(stmt.from, stats),
+          amount: optimizeExpr(stmt.amount, stats),
+        });
+        break;
+      }
+      case 'TokenTransfer': {
+        out.push({
+          ...stmt,
+          to: optimizeExpr(stmt.to, stats),
+          amount: optimizeExpr(stmt.amount, stats),
         });
         break;
       }
@@ -585,6 +642,13 @@ function optimizeExpr(expr: MIRExpr, stats: OptimizationPassStats): MIRExpr {
 
     case 'TryPropagate':
       return { ...expr, operand: optimizeExpr(expr.operand, stats) };
+
+    case 'ContractStateGet':
+      return expr;
+
+    case 'StateMapGet':
+    case 'StateMapContains':
+      return { ...expr, key: optimizeExpr(expr.key, stats) };
   }
 }
 
@@ -615,6 +679,31 @@ function countSlotUsageInBlock(
       case 'FieldSet':
         countSlotUsageInExpr(s.object, reads);
         countSlotUsageInExpr(s.value, reads);
+        break;
+      case 'ContractStateSet':
+        countSlotUsageInExpr(s.value, reads);
+        break;
+      case 'StateMapSet':
+        countSlotUsageInExpr(s.key, reads);
+        countSlotUsageInExpr(s.value, reads);
+        break;
+      case 'StateMapRemove':
+        countSlotUsageInExpr(s.key, reads);
+        break;
+      case 'EmitEvent':
+        for (const a of s.args) countSlotUsageInExpr(a, reads);
+        break;
+      case 'CheckFail':
+        countSlotUsageInExpr(s.condition, reads);
+        for (const a of s.args) countSlotUsageInExpr(a, reads);
+        break;
+      case 'TokenDeposit':
+        countSlotUsageInExpr(s.from, reads);
+        countSlotUsageInExpr(s.amount, reads);
+        break;
+      case 'TokenTransfer':
+        countSlotUsageInExpr(s.to, reads);
+        countSlotUsageInExpr(s.amount, reads);
         break;
       case 'ExprStmt':
         countSlotUsageInExpr(s.expr, reads);
@@ -705,6 +794,10 @@ function countSlotUsageInExpr(expr: MIRExpr, reads: Map<number, number>): void {
       break;
     case 'FieldGet':
       countSlotUsageInExpr(expr.object, reads);
+      break;
+    case 'StateMapGet':
+    case 'StateMapContains':
+      countSlotUsageInExpr(expr.key, reads);
       break;
     default:
       break;
@@ -813,6 +906,31 @@ function collectCalleesInBlock(stmts: MIRStmt[], out: Set<string>): void {
         collectCalleesInExpr(s.object, out);
         collectCalleesInExpr(s.value, out);
         break;
+      case 'ContractStateSet':
+        collectCalleesInExpr(s.value, out);
+        break;
+      case 'StateMapSet':
+        collectCalleesInExpr(s.key, out);
+        collectCalleesInExpr(s.value, out);
+        break;
+      case 'StateMapRemove':
+        collectCalleesInExpr(s.key, out);
+        break;
+      case 'EmitEvent':
+        for (const a of s.args) collectCalleesInExpr(a, out);
+        break;
+      case 'CheckFail':
+        collectCalleesInExpr(s.condition, out);
+        for (const a of s.args) collectCalleesInExpr(a, out);
+        break;
+      case 'TokenDeposit':
+        collectCalleesInExpr(s.from, out);
+        collectCalleesInExpr(s.amount, out);
+        break;
+      case 'TokenTransfer':
+        collectCalleesInExpr(s.to, out);
+        collectCalleesInExpr(s.amount, out);
+        break;
       case 'ExprStmt':
         collectCalleesInExpr(s.expr, out);
         break;
@@ -892,6 +1010,10 @@ function collectCalleesInExpr(expr: MIRExpr, out: Set<string>): void {
       break;
     case 'FieldGet':
       collectCalleesInExpr(expr.object, out);
+      break;
+    case 'StateMapGet':
+    case 'StateMapContains':
+      collectCalleesInExpr(expr.key, out);
       break;
     default:
       break;

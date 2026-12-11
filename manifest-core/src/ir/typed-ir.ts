@@ -1,4 +1,4 @@
-import { BinaryOp, SourceSpan, UnaryOp } from '../core/ast-v2.ts';
+import { BinaryOp, ContractFnRole, SourceSpan, UnaryOp } from '../core/ast-v2.ts';
 import { SyntaxProfile } from '../core/profile.ts';
 import { formatSemanticType, SemanticType } from '../semantics/types.ts';
 
@@ -179,6 +179,27 @@ export type MIRExpr =
       operand: MIRExpr;
       type: SemanticType;
       span: SourceSpan;
+    }
+  | {
+      kind: 'ContractStateGet';
+      fieldName: string;
+      fieldIndex: number;
+      type: SemanticType;
+      span: SourceSpan;
+    }
+  | {
+      kind: 'StateMapGet';
+      fieldName: string;
+      key: MIRExpr;
+      type: SemanticType;
+      span: SourceSpan;
+    }
+  | {
+      kind: 'StateMapContains';
+      fieldName: string;
+      key: MIRExpr;
+      type: SemanticType;
+      span: SourceSpan;
     };
 
 export type MIRMatchArm = {
@@ -235,6 +256,51 @@ export type MIRStmt =
       value: MIRExpr;
       span: SourceSpan;
     }
+  | {
+      kind: 'ContractStateSet';
+      fieldName: string;
+      fieldIndex: number;
+      value: MIRExpr;
+      span: SourceSpan;
+    }
+  | {
+      kind: 'StateMapSet';
+      fieldName: string;
+      key: MIRExpr;
+      value: MIRExpr;
+      span: SourceSpan;
+    }
+  | {
+      kind: 'StateMapRemove';
+      fieldName: string;
+      key: MIRExpr;
+      span: SourceSpan;
+    }
+  | {
+      kind: 'EmitEvent';
+      eventName: string;
+      args: MIRExpr[];
+      span: SourceSpan;
+    }
+  | {
+      kind: 'CheckFail';
+      condition: MIRExpr;
+      errorName: string;
+      args: MIRExpr[];
+      span: SourceSpan;
+    }
+  | {
+      kind: 'TokenDeposit';
+      from: MIRExpr;
+      amount: MIRExpr;
+      span: SourceSpan;
+    }
+  | {
+      kind: 'TokenTransfer';
+      to: MIRExpr;
+      amount: MIRExpr;
+      span: SourceSpan;
+    }
   | { kind: 'ExprStmt'; expr: MIRExpr; span: SourceSpan }
   | {
       kind: 'If';
@@ -260,6 +326,42 @@ export type MIRStmt =
       span: SourceSpan;
     };
 
+export interface MIRContractStateField {
+  name: string;
+  index: number;
+  type: SemanticType;
+  defaultInit?: MIRExpr;
+  span: SourceSpan;
+}
+
+export interface MIRContractError {
+  name: string;
+  fields: Array<{ name: string; type: SemanticType }>;
+  span: SourceSpan;
+}
+
+export interface MIRContractEvent {
+  name: string;
+  fields: Array<{ name: string; type: SemanticType }>;
+  span: SourceSpan;
+}
+
+export interface MIRContractMethod extends MIRFunction {
+  role: ContractFnRole;
+  isPayable: boolean;
+  signerParams: string[];
+}
+
+export interface ContractMIR {
+  name: string;
+  exported: boolean;
+  stateFields: MIRContractStateField[];
+  errors: MIRContractError[];
+  events: MIRContractEvent[];
+  methods: MIRContractMethod[];
+  span: SourceSpan;
+}
+
 export interface MIRFunction {
   name: string;
   exported: boolean;
@@ -283,6 +385,7 @@ export interface MIRModule {
   denies: string[];
   structs: MIRStruct[];
   enums: MIREnum[];
+  contracts?: ContractMIR[];
   globals: MIRGlobal[];
   functions: MIRFunction[];
   entryFunction?: string;
@@ -382,6 +485,32 @@ export function formatMIRModule(mir: MIRModule): string {
     lines.push(`  }`);
   }
 
+  for (const c of mir.contracts || []) {
+    lines.push('');
+    lines.push(`  contract ${c.name} {`);
+    for (const sf of c.stateFields) {
+      lines.push(`    state ${sf.name}#${sf.index}: ${formatSemanticType(sf.type)}`);
+    }
+    for (const err of c.errors) {
+      lines.push(`    error ${err.name}(${err.fields.map((f) => `${f.name}: ${formatSemanticType(f.type)}`).join(', ')})`);
+    }
+    for (const ev of c.events) {
+      lines.push(`    event ${ev.name}(${ev.fields.map((f) => `${f.name}: ${formatSemanticType(f.type)}`).join(', ')})`);
+    }
+    for (const m of c.methods) {
+      const pStr = m.params
+        .map((p) => `${m.signerParams.includes(p.name) ? 'signer ' : ''}%${p.name}#${p.slot}: ${formatSemanticType(p.type)}`)
+        .join(', ');
+      const tags = [m.isPayable ? 'payable' : '', m.role].filter(Boolean).join(' ');
+      lines.push(`    ${tags} fn @${m.name}(${pStr}) -> ${formatSemanticType(m.returnType)} {`);
+      for (const s of m.body) {
+        formatStmt(s, '      ', lines);
+      }
+      lines.push(`    }`);
+    }
+    lines.push(`  }`);
+  }
+
   lines.push(`}`);
   return lines.join('\n');
 }
@@ -404,6 +533,27 @@ function formatStmt(stmt: MIRStmt, indent: string, out: string[]): void {
       break;
     case 'FieldSet':
       out.push(`${indent}field.set(${formatExpr(stmt.object)}.${stmt.fieldName}#${stmt.fieldIndex}, ${formatExpr(stmt.value)})`);
+      break;
+    case 'ContractStateSet':
+      out.push(`${indent}state.set(self.${stmt.fieldName}#${stmt.fieldIndex}, ${formatExpr(stmt.value)})`);
+      break;
+    case 'StateMapSet':
+      out.push(`${indent}statemap.set(self.${stmt.fieldName}, ${formatExpr(stmt.key)}, ${formatExpr(stmt.value)})`);
+      break;
+    case 'StateMapRemove':
+      out.push(`${indent}statemap.remove(self.${stmt.fieldName}, ${formatExpr(stmt.key)})`);
+      break;
+    case 'EmitEvent':
+      out.push(`${indent}emit ${stmt.eventName}(${stmt.args.map(formatExpr).join(', ')})`);
+      break;
+    case 'CheckFail':
+      out.push(`${indent}check ${formatExpr(stmt.condition)} else fail ${stmt.errorName}(${stmt.args.map(formatExpr).join(', ')})`);
+      break;
+    case 'TokenDeposit':
+      out.push(`${indent}token.deposit(${formatExpr(stmt.from)}, ${formatExpr(stmt.amount)})`);
+      break;
+    case 'TokenTransfer':
+      out.push(`${indent}token.transfer(${formatExpr(stmt.to)}, ${formatExpr(stmt.amount)})`);
       break;
     case 'ExprStmt':
       out.push(`${indent}${formatExpr(stmt.expr)}`);
@@ -499,5 +649,11 @@ function formatExpr(expr: MIRExpr): string {
       return `${expr.enumName}::${expr.variantName}#${expr.variantTag}(${expr.args.map(formatExpr).join(', ')})`;
     case 'TryPropagate':
       return `try?(${formatExpr(expr.operand)})`;
+    case 'ContractStateGet':
+      return `state.get(self.${expr.fieldName}#${expr.fieldIndex})`;
+    case 'StateMapGet':
+      return `statemap.get(self.${expr.fieldName}, ${formatExpr(expr.key)})`;
+    case 'StateMapContains':
+      return `statemap.contains(self.${expr.fieldName}, ${formatExpr(expr.key)})`;
   }
 }

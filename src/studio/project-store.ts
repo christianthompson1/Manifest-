@@ -1124,6 +1124,86 @@ fn main() -> i64 effects(console, crypto) {
       },
     ],
   },
+  {
+    id: 'stage12-canonical-vault',
+    name: 'Canonical Vault Contract (Multi-Chain)',
+    description: 'Stage 12 unified chain-neutral smart contract with persistent state, StateMap, Signer<Address>, check/fail errors, events, and payable token deposits/transfers.',
+    kind: 'manifest',
+    syntaxProfile: 'professional',
+    compilerTarget: 'mvm',
+    files: [
+      {
+        id: 's12-vault-toml',
+        name: 'manifest.toml',
+        path: 'manifest.toml',
+        language: 'toml',
+        content: `[package]
+name = "canonical-vault"
+version = "1.0.0"
+entry = "src/vault.manifest"
+profile = "professional"
+target = "mvm"
+`,
+      },
+      {
+        id: 's12-vault-main',
+        name: 'vault.manifest',
+        path: 'src/vault.manifest',
+        language: 'manifest',
+        content: `module vault;
+
+requires state, token, event;
+
+export contract Vault {
+    state {
+        owner: Address;
+        total_deposited: i64 = 0;
+        balances: StateMap<Address, i64>;
+    }
+
+    error Unauthorized(caller: Address);
+    error ZeroAmount();
+    error InsufficientBalance(available: i64, needed: i64);
+
+    event Initialized(owner: Address);
+    event Deposited(sender: Address, amount: i64);
+    event Withdrawn(recipient: Address, amount: i64);
+
+    init fn initialize(signer owner: Address) effects(state, event) {
+        self.owner = owner;
+        emit Initialized(owner);
+    }
+
+    payable entry fn deposit(signer sender: Address, amount: i64) effects(state, token, event) {
+        check amount > 0 else fail ZeroAmount();
+        token.deposit(sender, amount);
+        let prev: i64 = self.balances.get(sender);
+        self.balances.set(sender, prev + amount);
+        self.total_deposited = self.total_deposited + amount;
+        emit Deposited(sender, amount);
+    }
+
+    entry fn withdraw(signer caller: Address, recipient: Address, amount: i64) effects(state, token, event) {
+        check amount > 0 else fail ZeroAmount();
+        let bal: i64 = self.balances.get(caller);
+        check bal >= amount else fail InsufficientBalance(bal, amount);
+        self.balances.set(caller, bal - amount);
+        token.transfer(recipient, amount);
+        emit Withdrawn(recipient, amount);
+    }
+
+    view fn balance_of(account: Address) -> i64 effects(state) {
+        return self.balances.get(account);
+    }
+
+    view fn owner_of() -> Address effects(state) {
+        return self.owner;
+    }
+}
+`,
+      },
+    ],
+  },
 ];
 
 export function createBlankProject(): ManifestProject {

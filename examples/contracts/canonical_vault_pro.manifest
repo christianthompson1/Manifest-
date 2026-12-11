@@ -1,0 +1,50 @@
+module vault;
+
+requires state, token, event;
+
+export contract Vault {
+    state {
+        owner: Address;
+        total_deposited: i64 = 0;
+        balances: StateMap<Address, i64>;
+    }
+
+    error Unauthorized(caller: Address);
+    error ZeroAmount();
+    error InsufficientBalance(available: i64, needed: i64);
+
+    event Initialized(owner: Address);
+    event Deposited(sender: Address, amount: i64);
+    event Withdrawn(recipient: Address, amount: i64);
+
+    init fn initialize(signer owner: Address) effects(state, event) {
+        self.owner = owner;
+        emit Initialized(owner);
+    }
+
+    payable entry fn deposit(signer sender: Address, amount: i64) effects(state, token, event) {
+        check amount > 0 else fail ZeroAmount();
+        token.deposit(sender, amount);
+        let prev: i64 = self.balances.get(sender);
+        self.balances.set(sender, prev + amount);
+        self.total_deposited = self.total_deposited + amount;
+        emit Deposited(sender, amount);
+    }
+
+    entry fn withdraw(signer caller: Address, recipient: Address, amount: i64) effects(state, token, event) {
+        check amount > 0 else fail ZeroAmount();
+        let bal: i64 = self.balances.get(caller);
+        check bal >= amount else fail InsufficientBalance(bal, amount);
+        self.balances.set(caller, bal - amount);
+        token.transfer(recipient, amount);
+        emit Withdrawn(recipient, amount);
+    }
+
+    view fn balance_of(account: Address) -> i64 effects(state) {
+        return self.balances.get(account);
+    }
+
+    view fn owner_of() -> Address effects(state) {
+        return self.owner;
+    }
+}

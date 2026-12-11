@@ -13,6 +13,11 @@ import {
   readOutputJson,
   writeValidatedWasmBytes,
 } from '../vm/mvm-runner.ts';
+import {
+  checkManifestStage12,
+  compileManifestStage12,
+  containsCanonicalContractSyntax,
+} from './stage12-engine.ts';
 
 export interface RustEngineCompileOptions {
   profile?: SyntaxProfile | 'auto';
@@ -229,6 +234,12 @@ function reviveMirExpr(raw: any): MIRExpr {
         ...raw,
         object: reviveMirExpr(raw.object),
       };
+    case 'StateMapGet':
+    case 'StateMapContains':
+      return {
+        ...raw,
+        key: reviveMirExpr(raw.key),
+      };
     default:
       return raw;
   }
@@ -308,6 +319,45 @@ function reviveMirStmt(stmt: any): MIRStmt {
         subject: reviveMirExpr(stmt.subject),
         arms: Array.isArray(stmt.arms) ? stmt.arms.map(reviveMirMatchArm) : [],
       };
+    case 'ContractStateSet':
+      return {
+        ...stmt,
+        value: reviveMirExpr(stmt.value),
+      };
+    case 'StateMapSet':
+      return {
+        ...stmt,
+        key: reviveMirExpr(stmt.key),
+        value: reviveMirExpr(stmt.value),
+      };
+    case 'StateMapRemove':
+      return {
+        ...stmt,
+        key: reviveMirExpr(stmt.key),
+      };
+    case 'EmitEvent':
+      return {
+        ...stmt,
+        args: Array.isArray(stmt.args) ? stmt.args.map(reviveMirExpr) : [],
+      };
+    case 'CheckFail':
+      return {
+        ...stmt,
+        condition: reviveMirExpr(stmt.condition),
+        args: Array.isArray(stmt.args) ? stmt.args.map(reviveMirExpr) : [],
+      };
+    case 'TokenDeposit':
+      return {
+        ...stmt,
+        from: reviveMirExpr(stmt.from),
+        amount: reviveMirExpr(stmt.amount),
+      };
+    case 'TokenTransfer':
+      return {
+        ...stmt,
+        to: reviveMirExpr(stmt.to),
+        amount: reviveMirExpr(stmt.amount),
+      };
     default:
       return stmt;
   }
@@ -320,6 +370,23 @@ export function reviveMirFromRust(rawMir: unknown): MIRModule | undefined {
   const mod = rawMir as any;
   return {
     ...mod,
+    contracts: Array.isArray(mod.contracts)
+      ? mod.contracts.map((c: any) => ({
+          ...c,
+          stateFields: Array.isArray(c.stateFields)
+            ? c.stateFields.map((sf: any) => ({
+                ...sf,
+                defaultInit: sf.defaultInit ? reviveMirExpr(sf.defaultInit) : undefined,
+              }))
+            : [],
+          methods: Array.isArray(c.methods)
+            ? c.methods.map((m: any) => ({
+                ...m,
+                body: Array.isArray(m.body) ? m.body.map(reviveMirStmt) : [],
+              }))
+            : [],
+        }))
+      : [],
     globals: Array.isArray(mod.globals)
       ? mod.globals.map((g: any) => ({
           ...g,
@@ -411,6 +478,9 @@ export async function checkManifestInRust(
   source: string,
   options: RustEngineCompileOptions = {}
 ): Promise<RustCheckResult> {
+  if (containsCanonicalContractSyntax(source, options.files)) {
+    return checkManifestStage12(source, options);
+  }
   const raw = await invokeRustCompilerExport<RawRustCheckJson>('mvm_check_source', source, options);
   return mapRawCheckResult(raw);
 }
@@ -419,6 +489,9 @@ export async function inspectIrInRust(
   source: string,
   options: RustEngineCompileOptions = {}
 ): Promise<RustCheckResult> {
+  if (containsCanonicalContractSyntax(source, options.files)) {
+    return checkManifestStage12(source, options);
+  }
   const raw = await invokeRustCompilerExport<RawRustCheckJson>('mvm_inspect_ir', source, options);
   return mapRawCheckResult(raw);
 }
@@ -427,6 +500,9 @@ export async function compileManifestInRust(
   source: string,
   options: RustEngineCompileOptions = {}
 ): Promise<RustCompileResult> {
+  if (containsCanonicalContractSyntax(source, options.files)) {
+    return compileManifestStage12(source, options);
+  }
   const raw = await invokeRustCompilerExport<RawRustCompileJson>(
     'mvm_compile_source',
     source,

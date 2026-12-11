@@ -9,10 +9,11 @@ export interface SourceSpan {
 }
 
 export type TypeNode =
-  | { kind: 'PrimitiveType'; name: 'i64' | 'f64' | 'bool' | 'str' | 'void' | 'any'; span: SourceSpan }
+  | { kind: 'PrimitiveType'; name: 'i64' | 'f64' | 'bool' | 'str' | 'void' | 'any' | 'address'; span: SourceSpan }
   | { kind: 'NamedType'; name: string; typeArgs: TypeNode[]; span: SourceSpan }
   | { kind: 'ArrayType'; elementType: TypeNode; span: SourceSpan }
   | { kind: 'MapType'; keyType: TypeNode; valueType: TypeNode; span: SourceSpan }
+  | { kind: 'StateMapType'; keyType: TypeNode; valueType: TypeNode; span: SourceSpan }
   | { kind: 'ResultType'; okType: TypeNode; errType: TypeNode; span: SourceSpan }
   | { kind: 'InferredType'; span: SourceSpan };
 
@@ -59,6 +60,7 @@ export interface EnumDecl {
 export interface FnParamDecl {
   name: string;
   type: TypeNode;
+  isSigner?: boolean;
   span: SourceSpan;
 }
 
@@ -108,6 +110,43 @@ export interface FnDecl {
   span: SourceSpan;
 }
 
+export type ContractFnRole = 'init' | 'entry' | 'view' | 'helper';
+
+export interface StateFieldDecl {
+  name: string;
+  type: TypeNode;
+  init?: SemanticExpr;
+  span: SourceSpan;
+}
+
+export interface ContractErrorDecl {
+  name: string;
+  fields: FnParamDecl[];
+  span: SourceSpan;
+}
+
+export interface ContractEventDecl {
+  name: string;
+  fields: FnParamDecl[];
+  span: SourceSpan;
+}
+
+export interface ContractMethodDecl extends FnDecl {
+  role: ContractFnRole;
+  isPayable: boolean;
+}
+
+export interface ContractDecl {
+  name: string;
+  exported: boolean;
+  stateFields: StateFieldDecl[];
+  errors: ContractErrorDecl[];
+  events: ContractEventDecl[];
+  methods: ContractMethodDecl[];
+  span: SourceSpan;
+  duplicateStateBlock?: boolean;
+}
+
 export interface MatchArm {
   pattern: MatchPattern;
   body: SemanticStmt[];
@@ -155,6 +194,20 @@ export type SemanticStmt =
       tryBody: SemanticStmt[];
       errBinding?: string;
       catchBody: SemanticStmt[];
+      span: SourceSpan;
+    }
+  | {
+      kind: 'EmitStmt';
+      eventName: string;
+      args: SemanticExpr[];
+      span: SourceSpan;
+    }
+  | {
+      kind: 'CheckFailStmt';
+      condition: SemanticExpr;
+      errorName: string;
+      args: SemanticExpr[];
+      messageExpr?: SemanticExpr;
       span: SourceSpan;
     };
 
@@ -245,6 +298,7 @@ export interface SemanticModule {
   structs: StructDecl[];
   enums: EnumDecl[];
   traits: TraitDecl[];
+  contracts: ContractDecl[];
   constants: ConstDecl[];
   globals: VarDecl[];
   functions: FnDecl[];

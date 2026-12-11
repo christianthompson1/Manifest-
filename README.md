@@ -13,10 +13,10 @@
 
 Modern scripting runtimes (JS, Python, Lua) grant scripts ambient authority by default. Manifest enforces **explicit, verifiable capabilities** from source code down to the VM:
 
-1. **Compile-Time & Runtime Capability Gates** — Scripts must explicitly declare `requires` / `denies` (`console`, `fs.read`, `fs.write`, `net`, `crypto`, `db`). Permissions are verified statically, embedded in the `.mbc` binary header, and enforced by the Rust VM at runtime.
+1. **Compile-Time & Runtime Capability Gates** — Scripts must explicitly declare `requires` / `denies` (`console`, `fs.read`, `fs.write`, `net`, `crypto`, `db`, plus contract capabilities `state`, `token`, `event`). Permissions are verified statically, embedded in the `.mbc` binary header, and enforced by the Rust VM and `ContractExecutionSession` at runtime.
 2. **Deterministic Resource Bounds** — `mvm-core` (`#![forbid(unsafe_code)]`) executes bytecode with strict step budgets and explicit host FFI boundaries—ideal for embedding untrusted plugins or AI-generated code inside Rust applications.
-3. **Two Interchangeable Syntax Profiles** — Write in concise **Professional** syntax (`fn`, `{}`) or readable **Beginner** syntax (`FUNCTION ... END`). Both normalize to the exact same AST, Typed IR, and `.mbc` bytecode.
-4. **Zero-Install Browser IDE & Solana Anchor Lowering** — Author and inspect bytecode, Typed IR, or generated Anchor Rust + IDL directly in **Manifest Studio** without heavy local toolchains.
+3. **Two Interchangeable Syntax Profiles** — Write in concise **Professional** syntax (`fn`, `contract`, `{}`) or readable **Beginner** syntax (`FUNCTION ... END`, `CONTRACT ... END`). Both normalize to the exact same AST, Typed IR, and `.mbc` bytecode.
+4. **Unified Multi-Chain Smart Contracts & Zero-Install Browser IDE** — Author chain-neutral `contract` / `CONTRACT` modules once with `state`, `StateMap`, `Signer<Address>`, `error`/`event`, `payable entry`, `view`, `token.deposit`/`token.transfer`, and `check ... else fail`, and lower the same canonical `ContractMIR` across MVM, EVM Solidity (`solc` + `@ethereumjs/evm`), TON Tact (`@tact-lang/compiler` + `@ton/sandbox`), Solana Anchor + IDL, and Aptos Move.
 
 ---
 
@@ -36,8 +36,8 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 
 | Path | Responsibility |
 |---|---|
-| [`manifest-core/`](./manifest-core/README.md) | Authoritative Rust compiler bridge (`engine/rust-engine.ts`), cross-profile formatter, TypeScript reference oracle (`core/`, `semantics/`, `ir/`, `bytecode/`), WASM/Web-JS/Native/Solana backends, explicit v0.x migrator (`migration/`), and CLI (`manifest-core/src/cli.ts`). |
-| `mvm/` | **Authoritative Manifest Compiler & Rust Virtual Machine** Cargo workspace: `manifest-compiler` (canonical lexer, Beginner/Professional parsers, multi-file resolver, type checker, capability/effect verifier, Typed MIR + optimizer, `.mbc` v1.0 emitter), `mvm-core` (`#![forbid(unsafe_code)]` verifier & bounded VM), `mvm-cli` (native `mvm` binary), and `mvm-wasm` (`public/wasm/mvm_wasm.wasm`). |
+| [`manifest-core/`](./manifest-core/README.md) | Compiler bridges (`engine/rust-engine.ts`, Stage 12 unified contract compiler `engine/stage12-engine.ts`), cross-profile formatter, AST/TypeChecker/Typed MIR/bytecode compiler (`core/`, `semantics/`, `ir/`, `bytecode/`), WASM/Web-JS/Native/Solana/EVM/Move/TON backends, explicit v0.x migrator (`migration/`), and CLI (`manifest-core/src/cli.ts`). |
+| `mvm/` | **Authoritative Rust Compiler & Virtual Machine** Cargo workspace: `manifest-compiler` (general-purpose Rust lexer/parser/IR/.mbc compiler built into `public/wasm/mvm_wasm.wasm`), `mvm-core` (`#![forbid(unsafe_code)]` verifier & bounded VM), `mvm-cli` (native `mvm` binary), and `mvm-wasm`. Note: when Stage 12 unified `contract` syntax is used without a local Rust toolchain rebuild, `engine/stage12-engine.ts` executes Stage 12 semantic analysis and `ContractMIR` lowering alongside the prebuilt `mvm_wasm.wasm`. |
 | `src/studio/` | React 19 + CodeMirror 6 IDE with Syntax Profile & Compiler Target selectors, separated **Run** vs **Build** workflows, `.mbc` / Typed IR / Capabilities inspector tabs, multi-project IndexedDB storage, and binary-safe ZIP import/export. |
 | `examples/` | Verified `.manifest` programs organized by `beginner/`, `professional/`, `web/`, `backend/`, and `contracts/`. |
 | `docs/` | Authoritative specifications, architecture documentation, security model, target matrix, verification baseline, and benchmarks. |
@@ -47,7 +47,8 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 ## 4. Authoritative Documentation Index
 
 - **[Language Overview (`docs/LANGUAGE.md`)](./docs/LANGUAGE.md)** — Quick tour of Manifest v1.0 and side-by-side Beginner vs Professional syntax equivalence.
-- **[Formal Language Specification (`docs/LANGUAGE_SPEC.md`)](./docs/LANGUAGE_SPEC.md)** — Normative v1.0 specification covering all 26 language areas and formal EBNF grammars.
+- **[Formal Language Specification (`docs/LANGUAGE_SPEC.md`)](./docs/LANGUAGE_SPEC.md)** — Normative v1.0 specification covering all language areas and formal EBNF grammars.
+- **[Unified Contract Specification (`docs/CONTRACT_SPEC.md`)](./docs/CONTRACT_SPEC.md)** — Canonical `contract` / `CONTRACT` model, 7 contract concepts, chain-neutral primitives (`Address`, `Signer<Address>`, `StateMap`, `token`, `check ... else fail`), rollback guarantees, and multi-chain target rules.
 - **[Bytecode Specification (`docs/BYTECODE_SPEC.md`)](./docs/BYTECODE_SPEC.md)** — Binary `.mbc` v1.0 header, section directory, constant pool, opcode table (`0x00`–`0x81`), and static verification rules.
 - **[Virtual Machine Specification (`docs/VM_SPEC.md`)](./docs/VM_SPEC.md)** — Rust MVM architecture (`mvm-core`, `mvm-cli`, `mvm-wasm`), memory model, resource bounds, and WASM host ABI.
 - **[Compiler Targets (`docs/COMPILER_TARGETS.md`)](./docs/COMPILER_TARGETS.md)** — Honest support levels, artifacts, execution engines, and host toolchain requirements across all 8 targets (`mvm`, `web-js`, `wasm`, `native`, `solana-sbf`, `evm-solidity`, `move`, `ton-tact`).
@@ -70,7 +71,7 @@ Both profiles interoperate across multi-file `import` / `export` graphs and can 
 # 1. Type-check TypeScript across manifest-core and Manifest Studio
 npm run lint
 
-# 2. Run Stage 6-11 test suites, Solana LiteSVM, Orchestrator, Editor & v1.0 upgrade suites
+# 2. Run Stage 6-12 test suites, Solana LiteSVM, Orchestrator, Editor & v1.0 upgrade suites
 npm run manifest:test
 
 # 3. Run individual Stage verification suites
@@ -80,6 +81,7 @@ npm run manifest:test:stage8
 npm run manifest:test:stage9
 npm run manifest:test:stage10
 npm run manifest:test:stage11
+npm run manifest:test:stage12
 
 # 4. Run compiler, TS evaluator, Direct WASM, and Rust MVM benchmarks
 npm run manifest:bench

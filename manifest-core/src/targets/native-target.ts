@@ -91,6 +91,11 @@ class NativeLoweringContext {
         return `M_${sanitizeRustIdent(t.name)}`;
       case 'result':
         return `Result<${this.mapRustType(t.ok, spanLine, spanCol)}, ${this.mapRustType(t.err, spanLine, spanCol)}>`;
+      case 'address':
+      case 'signer':
+        return 'String';
+      case 'state_map':
+        return `std::collections::BTreeMap<String, ${this.mapRustType(t.value, spanLine, spanCol)}>`;
       case 'type_param':
         this.addError(
           'E_NATIVE_UNSUPPORTED_TYPE',
@@ -136,6 +141,11 @@ class NativeLoweringContext {
       }
       case 'result':
         return `Ok(${this.defaultRustValue(t.ok, spanLine, spanCol)})`;
+      case 'address':
+      case 'signer':
+        return 'String::new()';
+      case 'state_map':
+        return 'std::collections::BTreeMap::new()';
       case 'void':
       case 'any':
         return '()';
@@ -227,6 +237,20 @@ class NativeLoweringContext {
         });
         break;
       }
+      case 'ContractStateSet':
+      case 'StateMapSet':
+      case 'StateMapRemove':
+      case 'EmitEvent':
+      case 'CheckFail':
+      case 'TokenDeposit':
+      case 'TokenTransfer':
+        this.addError(
+          'E_NATIVE_UNSUPPORTED_CONTRACT',
+          `Contract statement '${stmt.kind}' is not supported by the general-purpose Native executable target.`,
+          stmt.span.line,
+          stmt.span.column
+        );
+        break;
       default:
         assertNever(stmt, 'MIRStmt');
     }
@@ -329,6 +353,16 @@ class NativeLoweringContext {
         }
         return `(${this.emitExpr(expr.operand, fn)}).unwrap_or_else(|e| panic!("Manifest trap: Result::Err propagated: {:?}", e))`;
       }
+      case 'ContractStateGet':
+      case 'StateMapGet':
+      case 'StateMapContains':
+        this.addError(
+          'E_NATIVE_UNSUPPORTED_CONTRACT',
+          `Contract expression '${expr.kind}' is not supported by the general-purpose Native executable target.`,
+          expr.span.line,
+          expr.span.column
+        );
+        return '()';
       default:
         assertNever(expr, 'MIRExpr');
     }
@@ -440,6 +474,15 @@ export function emitStandaloneRustSourceWithDiagnostics(mir: MIRModule): {
   diagnostics: SemanticDiagnostic[];
 } {
   const ctx = new NativeLoweringContext(mir);
+  if (mir.contracts && mir.contracts.length > 0) {
+    ctx.addError(
+      'E_NATIVE_UNSUPPORTED_CONTRACT',
+      `Contract '${mir.contracts[0].name}' cannot be compiled to the general-purpose Native executable target.`,
+      mir.contracts[0].span.line,
+      mir.contracts[0].span.column,
+      'Compile stateful contracts with MVM (.mbc), Solana (SBF), EVM Solidity, Move, or TON Tact.'
+    );
+  }
   for (const r of mir.requires) {
     for (const d of mir.denies) {
       if (capabilityOverlaps(r, d)) {

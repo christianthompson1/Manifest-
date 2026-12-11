@@ -1,7 +1,4 @@
-/**
- * Node-only EVM Solidity Toolchain & @ethereumjs/evm Execution Harness.
- * Must NEVER be imported by browser Studio bundles.
- */
+import { createRequire } from 'node:module';
 import solc from 'solc';
 import { createEVM } from '@ethereumjs/evm';
 import { bytesToBigInt, createAddressFromString, hexToBytes } from '@ethereumjs/util';
@@ -9,6 +6,9 @@ import { MIRModule } from '../ir/typed-ir.ts';
 import { SemanticDiagnostic, SemanticType } from '../semantics/types.ts';
 import { buildEvmSolidityTarget, EvmSolidityBuildResult } from './evm-solidity-target.ts';
 import { CompileStatus, ExecutionStatus, ValidationStatus } from './target-contract.ts';
+
+const req = createRequire(import.meta.url);
+const { keccak_256 } = req('@noble/hashes/sha3.js') as { keccak_256: (data: Uint8Array) => Uint8Array };
 
 export interface EvmCompileBytecodeResult {
   success: boolean;
@@ -32,6 +32,119 @@ export interface EvmExecutionResult extends EvmCompileBytecodeResult {
   gasUsed?: string;
   reverted: boolean;
   revertReason?: string;
+}
+
+export interface EvmContractCallResult {
+  ok: boolean;
+  returnValues: unknown[];
+  returnValue?: unknown;
+  events: Array<{ name: string; args: Record<string, unknown> }>;
+  gasUsed: string;
+  reverted: boolean;
+  revertReason?: string;
+}
+
+export interface EvmContractSession {
+  contractName: string;
+  contractAddress: string;
+  abi: any[];
+  compiled: EvmCompileBytecodeResult;
+  fundAccount(addressHex: string, weiAmount: bigint): Promise<void>;
+  getBalance(addressHex: string): Promise<bigint>;
+  getContractBalance(): Promise<bigint>;
+  call(
+    methodName: string,
+    args?: unknown[],
+    options?: { caller?: string; value?: bigint }
+  ): Promise<EvmContractCallResult>;
+}
+
+function keccakTopicHex(sig: string): string {
+  const bytes = keccak_256(new TextEncoder().encode(sig));
+  return Buffer.from(bytes).toString('hex');
+}
+
+function encodeAbiWordBigInt(val: bigint): string {
+  const masked = val < 0n ? (1n << 256n) + val : val;
+  return masked.toString(16).padStart(64, '0');
+}
+
+function encodeAbiParams(inputs: Array<{ type: string }>, args: unknown[]): string {
+  const heads: string[] = [];
+  const tails: string[] = [];
+  let headSize = inputs.length * 32;
+  const tailOffsets: number[] = [];
+
+  for (let i = 0; i < inputs.length; i++) {
+    const t = inputs[i].type;
+    const v = args[i];
+    if (t === 'string') {
+      tailOffsets.push(i);
+      const utf8 = new TextEncoder().encode(String(v ?? ''));
+      const paddedLen = Math.ceil(utf8.length / 32) * 32;
+      const buf = new Uint8Array(32 + paddedLen);
+      buf.set(Buffer.from(encodeAbiWordBigInt(BigInt(utf8.length)), 'hex'), 0);
+      buf.set(utf8, 32);
+      tails.push(Buffer.from(buf).toString('hex'));
+      heads.push('');
+    } else if (t === 'address') {
+      const hex = String(v ?? '0x0000000000000000000000000000000000000000')
+        .replace(/^0x/i, '')
+        .toLowerCase()
+        .padStart(40, '0')
+        .slice(-40);
+      heads.push(hex.padStart(64, '0'));
+      tails.push('');
+    } else if (t === 'bool') {
+      heads.push(encodeAbiWordBigInt(v ? 1n : 0n));
+      tails.push('');
+    } else {
+      heads.push(encodeAbiWordBigInt(BigInt((v as any) ?? 0)));
+      tails.push('');
+    }
+  }
+
+  let runningTailOffset = headSize;
+  for (const idx of tailOffsets) {
+    heads[idx] = encodeAbiWordBigInt(BigInt(runningTailOffset));
+    runningTailOffset += tails[idx].length / 2;
+  }
+  return heads.join('') + tails.join('');
+}
+
+function decodeAbiTuple(outputs: Array<{ name?: string; type: string }>, bytes: Uint8Array): unknown[] {
+  const out: unknown[] = [];
+  for (let i = 0; i < outputs.length; i++) {
+    const off = i * 32;
+    if (off + 32 > bytes.length) {
+      out.push(undefined);
+      continue;
+    }
+    const t = outputs[i].type;
+    const slice = bytes.slice(off, off + 32);
+    if (t === 'bool') {
+      out.push(bytesToBigInt(slice) !== 0n);
+    } else if (t === 'address') {
+      out.push(`0x${Buffer.from(slice.slice(12, 32)).toString('hex')}`);
+    } else if (t === 'string') {
+      const strOffset = Number(bytesToBigInt(slice));
+      if (strOffset + 32 <= bytes.length) {
+        const strLen = Number(bytesToBigInt(bytes.slice(strOffset, strOffset + 32)));
+        const dataEnd = Math.min(bytes.length, strOffset + 32 + strLen);
+        out.push(new TextDecoder().decode(bytes.slice(strOffset + 32, dataEnd)));
+      } else {
+        out.push('');
+      }
+    } else if (t.startsWith('int')) {
+      const w = bytesToBigInt(slice);
+      const two255 = 1n << 255n;
+      const two256 = 1n << 256n;
+      out.push(w >= two255 ? w - two256 : w);
+    } else {
+      out.push(bytesToBigInt(slice));
+    }
+  }
+  return out;
 }
 
 function decodeAbiString(returnBytes: Uint8Array): string {
@@ -59,7 +172,6 @@ function decodeManifestLogEvents(
 ): string[] {
   const out: string[] = [];
   for (const log of rawLogs) {
-    // @ethereumjs/evm log tuple: [addressBytes, topicsArray, dataBytes]
     const topics: Uint8Array[] = log[1] || [];
     const dataBytes: Uint8Array = log[2] || new Uint8Array();
     if (manifestLogTopic0 && topics.length > 0) {
@@ -72,11 +184,36 @@ function decodeManifestLogEvents(
   return out;
 }
 
-function decodeRevertReason(returnValue: Uint8Array): string | undefined {
+function decodeAbiEvents(rawLogs: Array<any>, abi: any[]): Array<{ name: string; args: Record<string, unknown> }> {
+  const evAbis = (abi || []).filter((x) => x.type === 'event');
+  const topicMap = new Map<string, any>();
+  for (const ev of evAbis) {
+    const sig = `${ev.name}(${(ev.inputs || []).map((i: any) => i.type).join(',')})`;
+    topicMap.set(keccakTopicHex(sig), ev);
+  }
+  const events: Array<{ name: string; args: Record<string, unknown> }> = [];
+  for (const log of rawLogs) {
+    const topics: Uint8Array[] = log[1] || [];
+    const dataBytes: Uint8Array = log[2] || new Uint8Array();
+    if (topics.length === 0) continue;
+    const t0 = Buffer.from(topics[0]).toString('hex');
+    const evAbi = topicMap.get(t0);
+    if (!evAbi) continue;
+    const nonIndexed = (evAbi.inputs || []).filter((i: any) => !i.indexed);
+    const decoded = decodeAbiTuple(nonIndexed, dataBytes);
+    const argsObj: Record<string, unknown> = {};
+    nonIndexed.forEach((inp: any, idx: number) => {
+      argsObj[inp.name || `arg${idx}`] = decoded[idx];
+    });
+    events.push({ name: evAbi.name, args: argsObj });
+  }
+  return events;
+}
+
+function decodeRevertReason(returnValue: Uint8Array, abi?: any[]): string | undefined {
   if (!returnValue || returnValue.length < 4) return undefined;
   const selector = Buffer.from(returnValue.slice(0, 4)).toString('hex');
   if (selector === '4e487b71' && returnValue.length >= 36) {
-    // Solidity Panic(uint256 code)
     const code = bytesToBigInt(returnValue.slice(4, 36));
     if (code === 0x11n) return 'Solidity Panic(0x11): Arithmetic overflow/underflow';
     if (code === 0x12n) return 'Solidity Panic(0x12): Division or modulo by zero';
@@ -84,9 +221,16 @@ function decodeRevertReason(returnValue: Uint8Array): string | undefined {
     return `Solidity Panic(0x${code.toString(16)})`;
   }
   if (selector === '08c379a0') {
-    // Error(string)
     const msg = decodeAbiString(returnValue.slice(4));
     return msg || 'Solidity Error(string)';
+  }
+  for (const item of abi || []) {
+    if (item.type !== 'error') continue;
+    const sig = `${item.name}(${(item.inputs || []).map((i: any) => i.type).join(',')})`;
+    if (keccakTopicHex(sig).slice(0, 8) === selector) {
+      const vals = decodeAbiTuple(item.inputs || [], returnValue.slice(4));
+      return `${item.name}(${vals.map((v) => String(v)).join(', ')})`;
+    }
   }
   return `EVM revert (0x${Buffer.from(returnValue).toString('hex')})`;
 }
@@ -184,6 +328,122 @@ export function compileSolidityWithSolc(build: EvmSolidityBuildResult): EvmCompi
 }
 
 /**
+ * Deploys a compiled canonical Manifest contract (or EVM module) to an in-process
+ * persistent `@ethereumjs/evm` instance and provides real multi-transaction invocation.
+ */
+export async function deployEvmContractSession(
+  mir: MIRModule,
+  options?: { initialDeployerBalance?: bigint }
+): Promise<EvmContractSession> {
+  const solidityBuild = buildEvmSolidityTarget(mir);
+  const compiled = compileSolidityWithSolc(solidityBuild);
+  if (!compiled.success || !compiled.bytecodeHex || !compiled.abi) {
+    const errText = compiled.diagnostics.map((d) => `${d.code}: ${d.message}`).join('; ');
+    throw new Error(`EVM contract compilation failed: ${errText || 'unknown error'}`);
+  }
+
+  const evm = await createEVM();
+  const defaultCaller = '0x1000000000000000000000000000000000000001';
+  const deployerAddr = createAddressFromString(defaultCaller);
+  await evm.stateManager.modifyAccountFields(deployerAddr, {
+    balance: options?.initialDeployerBalance ?? 1_000_000_000_000_000_000n,
+  });
+
+  const deployResult = await evm.runCall({
+    caller: deployerAddr,
+    gasLimit: 10_000_000n,
+    data: hexToBytes(`0x${compiled.bytecodeHex}`),
+  });
+
+  if (deployResult.execResult.exceptionError || !deployResult.createdAddress) {
+    const reason =
+      decodeRevertReason(deployResult.execResult.returnValue, compiled.abi) ||
+      deployResult.execResult.exceptionError?.error ||
+      'Contract deployment reverted';
+    throw new Error(`EVM contract deployment reverted: ${reason}`);
+  }
+
+  const contractAddr = deployResult.createdAddress;
+
+  return {
+    contractName: solidityBuild.contractName,
+    contractAddress: contractAddr.toString(),
+    abi: compiled.abi,
+    compiled,
+    async fundAccount(addressHex: string, weiAmount: bigint) {
+      const addr = createAddressFromString(addressHex);
+      await evm.stateManager.modifyAccountFields(addr, { balance: weiAmount });
+    },
+    async getBalance(addressHex: string): Promise<bigint> {
+      const acc = await evm.stateManager.getAccount(createAddressFromString(addressHex));
+      return acc ? acc.balance : 0n;
+    },
+    async getContractBalance(): Promise<bigint> {
+      const acc = await evm.stateManager.getAccount(contractAddr);
+      return acc ? acc.balance : 0n;
+    },
+    async call(
+      methodName: string,
+      args: unknown[] = [],
+      callOpts?: { caller?: string; value?: bigint }
+    ): Promise<EvmContractCallResult> {
+      const fnAbi = compiled.abi!.find((x: any) => x.type === 'function' && x.name === methodName);
+      if (!fnAbi) {
+        return {
+          ok: false,
+          returnValues: [],
+          events: [],
+          gasUsed: '0',
+          reverted: true,
+          revertReason: `Method '${methodName}' not found in contract ABI`,
+        };
+      }
+      const sig = `${fnAbi.name}(${(fnAbi.inputs || []).map((i: any) => i.type).join(',')})`;
+      const selectorHex =
+        compiled.methodIdentifiers?.[sig] || keccakTopicHex(sig).slice(0, 8);
+      const encodedArgs = encodeAbiParams(fnAbi.inputs || [], args);
+      const callerAddr = createAddressFromString(callOpts?.caller || defaultCaller);
+
+      const res = await evm.runCall({
+        caller: callerAddr,
+        to: contractAddr,
+        value: callOpts?.value ?? 0n,
+        gasLimit: 10_000_000n,
+        data: hexToBytes(`0x${selectorHex}${encodedArgs}`),
+      });
+
+      const events = decodeAbiEvents(res.execResult.logs || [], compiled.abi!);
+      const gasUsed = res.execResult.executionGasUsed.toString();
+
+      if (res.execResult.exceptionError) {
+        const revertReason =
+          decodeRevertReason(res.execResult.returnValue, compiled.abi) ||
+          res.execResult.exceptionError.error ||
+          'EVM execution reverted';
+        return {
+          ok: false,
+          returnValues: [],
+          events: [],
+          gasUsed,
+          reverted: true,
+          revertReason,
+        };
+      }
+
+      const returnValues = decodeAbiTuple(fnAbi.outputs || [], res.execResult.returnValue);
+      return {
+        ok: true,
+        returnValues,
+        returnValue: returnValues.length === 1 ? returnValues[0] : returnValues.length === 0 ? undefined : returnValues,
+        events,
+        gasUsed,
+        reverted: false,
+      };
+    },
+  };
+}
+
+/**
  * Compiles Manifest Typed MIR -> Solidity -> solc EVM bytecode and optionally executes
  * constructor + entry method (`main()`) on real in-process `@ethereumjs/evm`.
  */
@@ -226,7 +486,7 @@ export async function compileAndRunEvmNode(
 
   if (deployResult.execResult.exceptionError || !deployResult.createdAddress) {
     const revertReason =
-      decodeRevertReason(deployResult.execResult.returnValue) ||
+      decodeRevertReason(deployResult.execResult.returnValue, compiled.abi) ||
       deployResult.execResult.exceptionError?.error ||
       'Contract deployment reverted';
     return {
@@ -243,7 +503,7 @@ export async function compileAndRunEvmNode(
   const contractAddr = deployResult.createdAddress;
   const deployLogs = decodeManifestLogEvents(deployResult.execResult.logs || []);
 
-  // Find selector for entry function (`main(...)`)
+  // Find selector for entry function (`main(...)` or contract view/entry)
   const entryName = solidityBuild.entryFunctionName;
   const sigKey = Object.keys(compiled.methodIdentifiers || {}).find((sig) =>
     sig.startsWith(`${entryName}(`)
@@ -282,7 +542,7 @@ export async function compileAndRunEvmNode(
 
   if (callRes.execResult.exceptionError) {
     const revertReason =
-      decodeRevertReason(callRes.execResult.returnValue) ||
+      decodeRevertReason(callRes.execResult.returnValue, compiled.abi) ||
       callRes.execResult.exceptionError.error ||
       'EVM execution reverted';
     return {

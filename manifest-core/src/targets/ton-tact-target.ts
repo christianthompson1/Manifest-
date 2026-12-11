@@ -1,9 +1,19 @@
 import { BinaryOp } from '../core/ast-v2.ts';
-import { MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
+import { ContractMIR, MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
 import { capabilityCovers, capabilityOverlaps } from '../runtime/host-providers.ts';
 import { formatSemanticType, SemanticDiagnostic, SemanticType } from '../semantics/types.ts';
 import { CompilerTargetArtifact } from './target-registry.ts';
 import { CompileStatus, ExecutionStatus, ValidationStatus } from './target-contract.ts';
+
+export interface TonContractMethodMeta {
+  name: string;
+  role: 'init' | 'entry' | 'view' | 'helper';
+  isPayable: boolean;
+  messageName?: string;
+  getterName?: string;
+  params: Array<{ name: string; fieldName: string; type: SemanticType; isSigner: boolean }>;
+  returnType: SemanticType;
+}
 
 export interface TonTactBuildResult {
   success: boolean;
@@ -11,6 +21,9 @@ export interface TonTactBuildResult {
   entryFunctionName: string;
   entryReturnKind: SemanticType['kind'];
   hasMutableGlobals: boolean;
+  isCanonicalContract?: boolean;
+  contractMethods?: Record<string, TonContractMethodMeta>;
+  eventMessageMap?: Record<string, string>;
   tactCode: string;
   tactConfigJson: string;
   artifacts: CompilerTargetArtifact[];
@@ -54,6 +67,7 @@ function safeTactIdent(raw: string, prefix = '_m_'): string {
 class TactLowering {
   private readonly diagnostics: SemanticDiagnostic[] = [];
   private readonly module: MIRModule;
+  private readonly contract: ContractMIR | null;
   private readonly hasGlobals: boolean;
   private usesCheckedMath = false;
   private usesCheckedDiv = false;
@@ -64,7 +78,8 @@ class TactLowering {
 
   constructor(module: MIRModule) {
     this.module = module;
-    this.hasGlobals = module.globals.length > 0;
+    this.contract = module.contracts && module.contracts.length > 0 ? module.contracts[0] : null;
+    this.hasGlobals = module.globals.length > 0 || this.contract !== null;
   }
 
   private diag(code: string, message: string, line = 1, column = 1) {
@@ -79,6 +94,9 @@ class TactLowering {
         return 'Bool';
       case 'str':
         return 'String';
+      case 'address':
+      case 'signer':
+        return 'Address';
       case 'struct':
         return toTactStructName(t.name);
       case 'f64':
@@ -118,6 +136,46 @@ class TactLowering {
     }
   }
 
+  private mapFieldSerializedType(t: SemanticType, span?: { line: number; column: number }): string {
+    if (t.kind === 'i64') return 'Int as int64';
+    return this.mapType(t, span);
+  }
+
+  private mapStateMapKeyType(t: SemanticType, fieldName: string, span?: { line: number; column: number }): string {
+    if (t.kind === 'i64') return 'Int as int64';
+    if (t.kind === 'address' || t.kind === 'signer') return 'Address';
+    if (t.kind === 'str') {
+      this.diag(
+        'E_TACT_UNSUPPORTED_STATEMAP_KEY',
+        `StateMap '${fieldName}' uses 'str' keys, which TON Tact maps do not support (only i64 and Address keys are supported by Tact).`,
+        span?.line ?? 1,
+        span?.column ?? 1
+      );
+      return 'Int as int64';
+    }
+    this.diag(
+      'E_TACT_UNSUPPORTED_STATEMAP_KEY',
+      `StateMap '${fieldName}' key type '${formatSemanticType(t)}' is not supported in TON Tact maps.`,
+      span?.line ?? 1,
+      span?.column ?? 1
+    );
+    return 'Int as int64';
+  }
+
+  private mapStateMapValueType(t: SemanticType, fieldName: string, span?: { line: number; column: number }): string {
+    if (t.kind === 'i64') return 'Int as int64';
+    if (t.kind === 'bool') return 'Bool';
+    if (t.kind === 'address' || t.kind === 'signer') return 'Address';
+    if (t.kind === 'struct') return toTactStructName(t.name);
+    this.diag(
+      'E_TACT_UNSUPPORTED_STATEMAP_VALUE',
+      `StateMap '${fieldName}' value type '${formatSemanticType(t)}' is not supported in TON Tact maps.`,
+      span?.line ?? 1,
+      span?.column ?? 1
+    );
+    return 'Int as int64';
+  }
+
   private defaultValue(t: SemanticType, span?: { line: number; column: number }): string {
     switch (t.kind) {
       case 'i64':
@@ -126,6 +184,9 @@ class TactLowering {
         return 'false';
       case 'str':
         return '""';
+      case 'address':
+      case 'signer':
+        return 'newAddress(0, 0)';
       case 'struct': {
         const def = this.module.structs.find((s) => s.name === t.name);
         const sName = toTactStructName(t.name);
@@ -227,6 +288,7 @@ class TactLowering {
         if (expr.castKind === 'to_str') {
           if (expr.operand.type.kind === 'i64') return `(${inner}).toString()`;
           if (expr.operand.type.kind === 'bool') return `((${inner}) ? "true" : "false")`;
+          if (expr.operand.type.kind === 'address' || expr.operand.type.kind === 'signer') return `(${inner}).toString()`;
           if (expr.operand.type.kind === 'str') return inner;
         }
         this.diag(
@@ -265,6 +327,16 @@ class TactLowering {
       case 'FieldGet': {
         const obj = this.lowerExpr(expr.object, fn, insideContract);
         return `(${obj}).${safeTactIdent(expr.fieldName, 'f_')}`;
+      }
+      case 'ContractStateGet':
+        return `self._cs_${safeTactIdent(expr.fieldName, '')}`;
+      case 'StateMapGet': {
+        const keyExpr = this.lowerExpr(expr.key, fn, insideContract);
+        return `self._sm_get_${safeTactIdent(expr.fieldName, '')}(${keyExpr})`;
+      }
+      case 'StateMapContains': {
+        const keyExpr = this.lowerExpr(expr.key, fn, insideContract);
+        return `(self._sm_${safeTactIdent(expr.fieldName, '')}.get(${keyExpr}) != null)`;
       }
       case 'ArrayNew':
       case 'ArrayGet':
@@ -341,6 +413,7 @@ class TactLowering {
         const arg0 = expr.args[0];
         if (arg0?.type.kind === 'i64') return `(${args[0] ?? '0'}).toString()`;
         if (arg0?.type.kind === 'bool') return `((${args[0] ?? 'false'}) ? "true" : "false")`;
+        if (arg0?.type.kind === 'address' || arg0?.type.kind === 'signer') return `(${args[0] ?? 'newAddress(0, 0)'}).toString()`;
         if (arg0?.type.kind === 'str') return args[0] ?? '""';
         this.diag(
           'E_TACT_UNSUPPORTED_CAST',
@@ -396,6 +469,55 @@ class TactLowering {
         const obj = this.lowerExpr(stmt.object, fn, insideContract);
         const val = this.lowerExpr(stmt.value, fn, insideContract);
         out.push(`${indent}${obj}.${safeTactIdent(stmt.fieldName, 'f_')} = ${val};`);
+        return;
+      }
+      case 'ContractStateSet': {
+        const val = this.lowerExpr(stmt.value, fn, insideContract);
+        out.push(`${indent}self._cs_${safeTactIdent(stmt.fieldName, '')} = ${val};`);
+        return;
+      }
+      case 'StateMapSet': {
+        const keyExpr = this.lowerExpr(stmt.key, fn, insideContract);
+        const valExpr = this.lowerExpr(stmt.value, fn, insideContract);
+        out.push(`${indent}self._sm_${safeTactIdent(stmt.fieldName, '')}.set(${keyExpr}, ${valExpr});`);
+        return;
+      }
+      case 'StateMapRemove': {
+        const keyExpr = this.lowerExpr(stmt.key, fn, insideContract);
+        out.push(`${indent}self._sm_${safeTactIdent(stmt.fieldName, '')}.set(${keyExpr}, null);`);
+        return;
+      }
+      case 'EmitEvent': {
+        const evDef = this.contract?.events.find((e) => e.name === stmt.eventName);
+        const msgName = `Ev_${safeTactIdent(stmt.eventName, '')}`;
+        const args = stmt.args.map((a) => this.lowerExpr(a, fn, insideContract));
+        const pairs = (evDef?.fields || []).map(
+          (f, idx) => `${safeTactIdent(f.name, 'f_')}: ${args[idx] ?? this.defaultValue(f.type, stmt.span)}`
+        );
+        out.push(`${indent}emit(${msgName}{ ${pairs.join(', ')} }.toCell());`);
+        return;
+      }
+      case 'CheckFail': {
+        const cond = this.lowerExpr(stmt.condition, fn, insideContract);
+        out.push(`${indent}require(${cond}, ${JSON.stringify(stmt.errorName)});`);
+        return;
+      }
+      case 'TokenDeposit': {
+        const fromExpr = this.lowerExpr(stmt.from, fn, insideContract);
+        const amtExpr = this.lowerExpr(stmt.amount, fn, insideContract);
+        out.push(`${indent}require(sender() == ${fromExpr}, "UnauthorizedSigner");`);
+        out.push(`${indent}require(${amtExpr} >= 0, "InvalidDepositAmount");`);
+        out.push(`${indent}require(context().value >= ${amtExpr}, "InsufficientDepositValue");`);
+        return;
+      }
+      case 'TokenTransfer': {
+        const toExpr = this.lowerExpr(stmt.to, fn, insideContract);
+        const amtExpr = this.lowerExpr(stmt.amount, fn, insideContract);
+        out.push(`${indent}require(${amtExpr} >= 0, "InvalidTransferAmount");`);
+        out.push(`${indent}require(myBalance() >= ${amtExpr}, "InsufficientContractBalance");`);
+        out.push(
+          `${indent}if (${amtExpr} > 0) { send(SendParameters{ to: ${toExpr}, value: ${amtExpr}, mode: SendPayGasSeparately, bounce: false, body: emptyCell() }); }`
+        );
         return;
       }
       case 'ArraySet':
@@ -529,9 +651,22 @@ class TactLowering {
         }
       }
     }
-    const contractName = toTactContractName(this.module.moduleName);
-    const entryName = this.module.entryFunction || 'main';
-    const entryFn = this.module.functions.find((f) => f.name === entryName);
+    if (this.module.contracts && this.module.contracts.length > 1) {
+      this.diag(
+        'E_TACT_MULTIPLE_CONTRACTS',
+        `TON Tact module lowering currently supports one canonical contract per module (found ${this.module.contracts.length}).`
+      );
+    }
+
+    const contractName = this.contract
+      ? toTactContractName(this.contract.name)
+      : toTactContractName(this.module.moduleName);
+    const entryName = this.contract
+      ? this.contract.methods.find((m) => m.role === 'init' || m.role === 'entry')?.name || this.module.entryFunction || 'main'
+      : this.module.entryFunction || 'main';
+    const entryFn = this.contract
+      ? this.contract.methods.find((m) => m.name === entryName)
+      : this.module.functions.find((f) => f.name === entryName);
     const entryReturnKind: SemanticType['kind'] = entryFn?.returnType.kind ?? 'void';
 
     for (const en of this.module.enums) {
@@ -551,13 +686,83 @@ class TactLowering {
     for (const st of this.module.structs) {
       lines.push(`struct ${toTactStructName(st.name)} {`);
       for (const f of st.fields) {
-        lines.push(`    ${safeTactIdent(f.name, 'f_')}: ${this.mapType(f.type)};`);
+        lines.push(`    ${safeTactIdent(f.name, 'f_')}: ${this.mapFieldSerializedType(f.type)};`);
       }
       lines.push('}');
       lines.push('');
     }
 
-    // Functions
+    // Canonical contract event & receiver message declarations
+    const contractMethodMeta: Record<string, TonContractMethodMeta> = {};
+    const eventMessageMap: Record<string, string> = {};
+    const contractMessageDecls: string[] = [];
+
+    if (this.contract) {
+      for (const ev of this.contract.events) {
+        const msgName = `Ev_${safeTactIdent(ev.name, '')}`;
+        eventMessageMap[msgName] = ev.name;
+        contractMessageDecls.push(`message ${msgName} {`);
+        for (const f of ev.fields) {
+          contractMessageDecls.push(`    ${safeTactIdent(f.name, 'f_')}: ${this.mapFieldSerializedType(f.type, ev.span)};`);
+        }
+        contractMessageDecls.push('}', '');
+      }
+
+      for (const m of this.contract.methods) {
+        if ((m.role === 'init' || m.role === 'entry') && m.signerParams.length > 1) {
+          this.diag(
+            'E_TON_MULTIPLE_SIGNERS',
+            `Method '${m.name}' declares ${m.signerParams.length} Signer parameters (${m.signerParams.join(', ')}); TON Tact supports a single sender() signer per internal message.`,
+            m.span.line,
+            m.span.column
+          );
+        }
+
+        const paramMetas = m.params.map((p) => ({
+          name: p.name,
+          fieldName: safeTactIdent(p.name, 'p_'),
+          type: p.type,
+          isSigner: m.signerParams.includes(p.name),
+        }));
+
+        if (m.role === 'init' || m.role === 'entry') {
+          const msgName = `Msg_${safeTactIdent(m.name, '')}`;
+          contractMessageDecls.push(`message ${msgName} {`);
+          for (const pm of paramMetas) {
+            contractMessageDecls.push(`    ${pm.fieldName}: ${this.mapFieldSerializedType(pm.type, m.span)};`);
+          }
+          contractMessageDecls.push('}', '');
+          contractMethodMeta[m.name] = {
+            name: m.name,
+            role: m.role,
+            isPayable: m.isPayable,
+            messageName: msgName,
+            params: paramMetas,
+            returnType: m.returnType,
+          };
+        } else if (m.role === 'view') {
+          const getterName = TACT_RESERVED.has(m.name.toLowerCase()) ? `get_${m.name}` : m.name;
+          contractMethodMeta[m.name] = {
+            name: m.name,
+            role: m.role,
+            isPayable: false,
+            getterName,
+            params: paramMetas,
+            returnType: m.returnType,
+          };
+        } else {
+          contractMethodMeta[m.name] = {
+            name: m.name,
+            role: 'helper',
+            isPayable: false,
+            params: paramMetas,
+            returnType: m.returnType,
+          };
+        }
+      }
+    }
+
+    // Functions & contract methods
     const freeFunctions: string[] = [];
     const contractMethods: string[] = [];
 
@@ -570,7 +775,13 @@ class TactLowering {
       }
     }
 
-    // Emit helpers only if actually needed (will prepend helpers block right before contract)
+    if (this.contract) {
+      for (const m of this.contract.methods) {
+        contractMethods.push(...this.emitFunction(m, true, '    '), '');
+      }
+    }
+
+    // Emit helpers only if actually needed
     const helperLines: string[] = [];
     if (this.usesCheckedMath) {
       helperLines.push(
@@ -659,29 +870,48 @@ class TactLowering {
       );
     }
 
-    lines.push(...helperLines, ...freeFunctions);
+    lines.push(...helperLines, ...contractMessageDecls, ...freeFunctions);
 
     // Contract block
+    const hasContractInit = Boolean(this.contract?.methods.some((m) => m.role === 'init'));
     lines.push(`contract ${contractName} {`);
-    if (this.hasGlobals) {
+
+    if (this.module.globals.length > 0) {
       for (const g of this.module.globals) {
-        lines.push(`    _g_${g.slot}_${safeTactIdent(g.name, '')}: ${this.mapType(g.type, g.span)};`);
+        lines.push(`    _g_${g.slot}_${safeTactIdent(g.name, '')}: ${this.mapFieldSerializedType(g.type, g.span)};`);
       }
-      if (entryReturnKind !== 'void') {
-        lines.push(`    _lastResult: ${this.mapType(entryFn!.returnType)};`);
+      if (!this.contract && entryReturnKind !== 'void') {
+        lines.push(`    _lastResult: ${this.mapFieldSerializedType(entryFn!.returnType)};`);
       }
-      lines.push('    _initialized: Bool = false;');
+      if (!this.contract) {
+        lines.push('    _initialized: Bool = false;');
+      }
+      lines.push('');
+    }
+
+    if (this.contract) {
+      lines.push(`    _initialized: Bool = ${hasContractInit ? 'false' : 'true'};`);
+      for (const sf of this.contract.stateFields) {
+        const ident = safeTactIdent(sf.name, '');
+        if (sf.type.kind === 'state_map') {
+          const kTact = this.mapStateMapKeyType(sf.type.key, sf.name, sf.span);
+          const vTact = this.mapStateMapValueType(sf.type.value, sf.name, sf.span);
+          lines.push(`    _sm_${ident}: map<${kTact}, ${vTact}>;`);
+        } else {
+          lines.push(`    _cs_${ident}: ${this.mapFieldSerializedType(sf.type, sf.span)};`);
+        }
+      }
       lines.push('');
     }
 
     // init()
     lines.push('    init() {');
     const initFn = this.module.functions.find((f) => f.name === '__init__');
-    if (this.hasGlobals) {
+    if (this.module.globals.length > 0) {
       for (const g of this.module.globals) {
         lines.push(`        self._g_${g.slot}_${safeTactIdent(g.name, '')} = ${this.defaultValue(g.type, g.span)};`);
       }
-      if (entryReturnKind !== 'void') {
+      if (!this.contract && entryReturnKind !== 'void') {
         lines.push(`        self._lastResult = ${this.defaultValue(entryFn!.returnType)};`);
       }
       if (initFn) {
@@ -689,55 +919,148 @@ class TactLowering {
           this.lowerStmt(s, initFn, '        ', true, lines);
         }
       }
-      lines.push('        self._initialized = true;');
+      if (!this.contract) {
+        lines.push('        self._initialized = true;');
+      }
+    }
+    if (this.contract) {
+      const dummyFn: MIRFunction = {
+        name: '__ctor__',
+        exported: false,
+        isAsync: false,
+        isEntry: false,
+        isSynthetic: true,
+        params: [],
+        locals: [],
+        returnType: { kind: 'void' },
+        effects: [],
+        body: [],
+        span: { line: 1, column: 1, endLine: 1, endColumn: 1 },
+      };
+      for (const sf of this.contract.stateFields) {
+        const ident = safeTactIdent(sf.name, '');
+        if (sf.type.kind === 'state_map') {
+          lines.push(`        self._sm_${ident} = emptyMap();`);
+        } else if (sf.defaultInit) {
+          lines.push(`        self._cs_${ident} = ${this.lowerExpr(sf.defaultInit, dummyFn, true)};`);
+        } else {
+          lines.push(`        self._cs_${ident} = ${this.defaultValue(sf.type, sf.span)};`);
+        }
+      }
     }
     lines.push('    }');
     lines.push('');
+
+    // StateMap get helpers
+    if (this.contract) {
+      for (const sf of this.contract.stateFields) {
+        if (sf.type.kind !== 'state_map') continue;
+        const ident = safeTactIdent(sf.name, '');
+        const kType = this.mapType(sf.type.key, sf.span);
+        const vType = this.mapType(sf.type.value, sf.span);
+        const defVal = this.defaultValue(sf.type.value, sf.span);
+        lines.push(`    fun _sm_get_${ident}(k: ${kType}): ${vType} {`);
+        lines.push(`        let v: ${vType}? = self._sm_${ident}.get(k);`);
+        lines.push(`        if (v != null) { return v!!; }`);
+        lines.push(`        return ${defVal};`);
+        lines.push('    }');
+        lines.push('');
+      }
+    }
 
     if (contractMethods.length > 0) {
       lines.push(...contractMethods);
     }
 
-    const entryCallIdent = `_m_fn_${safeTactIdent(entryName, '')}`;
-    const entryParamsSig = (entryFn?.params || [])
-      .map((p) => `p_${p.slot}_${safeTactIdent(p.name, '')}: ${this.mapType(p.type, p.span)}`)
-      .join(', ');
-    const entryArgsFwd = (entryFn?.params || [])
-      .map((p) => `p_${p.slot}_${safeTactIdent(p.name, '')}`)
-      .join(', ');
-    const entryRetTact = entryReturnKind === 'void' ? '' : `: ${this.mapType(entryFn!.returnType)}`;
-
-    lines.push('    receive("run") {');
-    if (this.hasGlobals && entryFn && (!entryFn.params || entryFn.params.length === 0)) {
-      if (entryReturnKind === 'void') {
-        lines.push(`        self.${entryCallIdent}();`);
-      } else {
-        lines.push(`        self._lastResult = self.${entryCallIdent}();`);
-      }
-    }
-    lines.push('    }');
-    lines.push('');
-
-    // Entry getter `get fun main(...)`
-    if (entryReturnKind === 'void') {
-      lines.push(`    get fun main(${entryParamsSig}): Bool {`);
-      if (!this.hasGlobals && entryFn) {
-        lines.push(`        ${entryCallIdent}(${entryArgsFwd});`);
-      }
-      lines.push('        return true;');
+    if (this.contract) {
+      // Deploy ping receiver so initial deployment sets up storage without triggering Manifest init()
+      lines.push('    receive("__deploy__") {');
       lines.push('    }');
-    } else {
-      lines.push(`    get fun main(${entryParamsSig})${entryRetTact} {`);
-      if (this.hasGlobals) {
-        if (!entryFn?.params || entryFn.params.length === 0) {
-          lines.push('        return self._lastResult;');
-        } else {
-          lines.push(`        return self.${entryCallIdent}(${entryArgsFwd});`);
+      lines.push('');
+
+      for (const m of this.contract.methods) {
+        const meta = contractMethodMeta[m.name];
+        const internalCall = `_m_fn_${safeTactIdent(m.name, '')}`;
+        if (m.role === 'init' || m.role === 'entry') {
+          lines.push(`    receive(msg: ${meta.messageName}) {`);
+          if (m.role === 'init') {
+            lines.push('        require(!self._initialized, "AlreadyInitialized");');
+          } else if (hasContractInit) {
+            lines.push('        require(self._initialized, "ContractNotInitialized");');
+          }
+          for (const pm of meta.params) {
+            if (pm.isSigner) {
+              lines.push(`        require(sender() == msg.${pm.fieldName}, "UnauthorizedSigner");`);
+            }
+          }
+          if (m.role === 'init') {
+            lines.push('        self._initialized = true;');
+          }
+          const callArgs = meta.params.map((pm) => `msg.${pm.fieldName}`).join(', ');
+          lines.push(`        self.${internalCall}(${callArgs});`);
+          lines.push('    }');
+          lines.push('');
+        } else if (m.role === 'view') {
+          const pSig = meta.params
+            .map((pm) => `${pm.fieldName}: ${this.mapType(pm.type, m.span)}`)
+            .join(', ');
+          const retStr = m.returnType.kind === 'void' ? '' : `: ${this.mapType(m.returnType, m.span)}`;
+          lines.push(`    get fun ${meta.getterName}(${pSig})${retStr} {`);
+          if (hasContractInit) {
+            lines.push('        require(self._initialized, "ContractNotInitialized");');
+          }
+          const callArgs = meta.params.map((pm) => pm.fieldName).join(', ');
+          if (m.returnType.kind === 'void') {
+            lines.push(`        self.${internalCall}(${callArgs});`);
+          } else {
+            lines.push(`        return self.${internalCall}(${callArgs});`);
+          }
+          lines.push('    }');
+          lines.push('');
         }
-      } else {
-        lines.push(`        return ${entryCallIdent}(${entryArgsFwd});`);
+      }
+    } else {
+      const entryCallIdent = `_m_fn_${safeTactIdent(entryName, '')}`;
+      const entryParamsSig = (entryFn?.params || [])
+        .map((p) => `p_${p.slot}_${safeTactIdent(p.name, '')}: ${this.mapType(p.type, p.span)}`)
+        .join(', ');
+      const entryArgsFwd = (entryFn?.params || [])
+        .map((p) => `p_${p.slot}_${safeTactIdent(p.name, '')}`)
+        .join(', ');
+      const entryRetTact = entryReturnKind === 'void' ? '' : `: ${this.mapType(entryFn!.returnType)}`;
+
+      lines.push('    receive("run") {');
+      if (this.hasGlobals && entryFn && (!entryFn.params || entryFn.params.length === 0)) {
+        if (entryReturnKind === 'void') {
+          lines.push(`        self.${entryCallIdent}();`);
+        } else {
+          lines.push(`        self._lastResult = self.${entryCallIdent}();`);
+        }
       }
       lines.push('    }');
+      lines.push('');
+
+      // Entry getter `get fun main(...)`
+      if (entryReturnKind === 'void') {
+        lines.push(`    get fun main(${entryParamsSig}): Bool {`);
+        if (!this.hasGlobals && entryFn) {
+          lines.push(`        ${entryCallIdent}(${entryArgsFwd});`);
+        }
+        lines.push('        return true;');
+        lines.push('    }');
+      } else {
+        lines.push(`    get fun main(${entryParamsSig})${entryRetTact} {`);
+        if (this.hasGlobals) {
+          if (!entryFn?.params || entryFn.params.length === 0) {
+            lines.push('        return self._lastResult;');
+          } else {
+            lines.push(`        return self.${entryCallIdent}(${entryArgsFwd});`);
+          }
+        } else {
+          lines.push(`        return ${entryCallIdent}(${entryArgsFwd});`);
+        }
+        lines.push('    }');
+      }
     }
 
     lines.push('}');
@@ -766,6 +1089,9 @@ class TactLowering {
         entryFunctionName: entryName,
         entryReturnKind,
         hasMutableGlobals: this.hasGlobals,
+        isCanonicalContract: Boolean(this.contract),
+        contractMethods: contractMethodMeta,
+        eventMessageMap,
         tactCode: '',
         tactConfigJson: '',
         artifacts: [],
@@ -782,6 +1108,9 @@ class TactLowering {
       entryFunctionName: entryName,
       entryReturnKind,
       hasMutableGlobals: this.hasGlobals,
+      isCanonicalContract: Boolean(this.contract),
+      contractMethods: contractMethodMeta,
+      eventMessageMap,
       tactCode,
       tactConfigJson,
       artifacts: [

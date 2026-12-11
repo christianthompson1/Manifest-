@@ -209,25 +209,39 @@ fn main() -> i64 effects(console, crypto) {
   {
     id: 'solana-smart-contracts',
     number: 8,
-    title: 'Solana Smart Contracts & SBF Pipeline',
+    title: 'Solana & Multi-Chain Contract Targets',
     category: 'Blockchain',
-    summary: 'Writing Solana programs in Manifest, Anchor Rust generation, and LiteSVM testing.',
-    content: `Manifest treats Solana development as a primary target:
-1. Define program accounts, state fields, and instruction constraints.
-2. The compiler calculates exact dynamic account space (Anchor 8-byte discriminator + fields).
-3. Anchor 0.30+ Rust source and IDL JSON are generated with checked arithmetic (checked_add, checked_sub) and PDA seeds.
-4. Real transactions and negative security constraints (unauthorized signers, overdrafts) are verified in-process using native LiteSVM.
-5. Deployable SBF .so ELF binaries are compiled in CI using .github/workflows/solana-sbf-build.yml.`,
-    exampleCode: `PROGRAM CounterProgram
-ACCOUNT CounterState
-    count: u64
-    authority: pubkey
-END
+    summary: 'Deploying canonical Manifest contracts across MVM, EVM Solidity, TON Tact, Solana Anchor, and Aptos Move.',
+    content: `Manifest supports multi-chain smart contract development from one unified contract model (plus legacy PROGRAM migration support):
+1. Write chain-neutral contract logic with state, error, event, init fn, entry fn, view fn, payable entry fn, signer, StateMap<K, V>, token.*, and check ... else fail.
+2. MVM executes stateful ContractExecutionSession transactions with atomic state/balance/event rollback.
+3. EVM Solidity (solc + @ethereumjs/evm) and TON Tact (@tact-lang/compiler + @ton/sandbox) compile and execute multi-tx contract sessions.
+4. Solana (solana-sbf) lowers contracts (including single-key StateMap PDAs) to Anchor 0.30+ Rust + IDL JSON; SBF .so builds require cargo-build-sbf.
+5. Aptos Move (move) generates Move.toml and resource modules with has key and Table; VM execution requires host aptos/move CLI.`,
+    exampleCode: `module solana_counter;
+requires [state];
 
-INSTRUCTION increment
-    REQUIRES [signer = authority]
-    MUTATE state.count = state.count + 1
-END`,
+export contract Counter {
+    state {
+        count: i64;
+        authority: Address;
+    }
+    error Unauthorized(caller: Address);
+
+    init fn initialize(signer authority: Address) {
+        self.count = 0;
+        self.authority = authority;
+    }
+
+    entry fn increment(signer caller: Address) {
+        check caller == self.authority else fail Unauthorized(caller);
+        self.count = self.count + 1;
+    }
+
+    view fn current() -> i64 {
+        return self.count;
+    }
+}`,
     exampleTarget: 'solana-sbf',
   },
   {
@@ -292,6 +306,57 @@ fn main() -> str effects(crypto) {
 // manifest package tree
 // manifest package verify --strict`,
     exampleTarget: 'mvm',
+  },
+  {
+    id: 'unified-contracts',
+    number: 12,
+    title: 'Unified Smart Contracts & Chain-Neutral Primitives',
+    category: 'Blockchain',
+    summary: 'Canonical Beginner & Professional contract syntax lowering through ContractMIR across MVM, EVM, TON, Solana, and Move.',
+    content: `Stage 12 unifies smart contracts inside the canonical Manifest language and Typed MIR:
+- Seven Core Concepts: persistent state { ... }, typed error / event / emit, one-time init fn, state-mutating entry fn, read-only view fn, payable entry fn, and authenticated signer parameters (Signer<Address>).
+- Chain-Neutral Primitives: StateMap<K, V> persistent mappings (state-only), token.deposit(signer, amount) / token.transfer(recipient, amount), and single-evaluation check <cond> else fail <Err>.
+- Security Invariants: Plain Address cannot forge Signer<Address> (E_SIGNER_FORGERY); view fn cannot mutate state or emit events (E_VIEW_MUTATION); non-payable entry cannot deposit tokens (E_NOT_PAYABLE); failed checks atomically roll back state, balances, and events.
+- Non-Chain Targets: web-js, wasm, and native reject contract modules explicitly rather than silently stripping state or chain semantics.`,
+    exampleCode: `module vault;
+requires [state, token, event];
+
+export contract Vault {
+    state {
+        owner: Address;
+        balances: StateMap<Address, i64>;
+    }
+
+    error Unauthorized(caller: Address);
+    error InsufficientBalance(available: i64, needed: i64);
+
+    event Deposited(sender: Address, amount: i64);
+    event Withdrawn(recipient: Address, amount: i64);
+
+    init fn initialize(signer owner: Address) {
+        self.owner = owner;
+    }
+
+    payable entry fn deposit(signer sender: Address, amount: i64) {
+        check amount > 0 else fail InsufficientBalance(0, amount);
+        token.deposit(sender, amount);
+        self.balances.set(sender, self.balances.get(sender) + amount);
+        emit Deposited(sender, amount);
+    }
+
+    entry fn withdraw(signer caller: Address, amount: i64) {
+        let bal: i64 = self.balances.get(caller);
+        check amount > 0 && bal >= amount else fail InsufficientBalance(bal, amount);
+        self.balances.set(caller, bal - amount);
+        token.transfer(caller, amount);
+        emit Withdrawn(caller, amount);
+    }
+
+    view fn balance_of(account: Address) -> i64 {
+        return self.balances.get(account);
+    }
+}`,
+    exampleTarget: 'evm-solidity',
   },
 ];
 

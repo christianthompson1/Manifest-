@@ -91,7 +91,7 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
     }
   }
 
-  // 2. Collect direct effects & callees per function
+  // 2. Collect direct effects & callees per function and contract method
   const fnMap = new Map<string, FnDecl>();
   const directEffects = new Map<string, Map<string, SourceSpan>>();
   const callGraph = new Map<string, Array<{ callee: string; span: SourceSpan }>>();
@@ -103,6 +103,23 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
     collectStmtsEffects(fn.body, effs, calls);
     directEffects.set(fn.name, effs);
     callGraph.set(fn.name, calls);
+  }
+
+  for (const contract of module.contracts || []) {
+    const methodNames = new Set(contract.methods.map((m) => m.name));
+    for (const m of contract.methods) {
+      const qualName = `${contract.name}.${m.name}`;
+      fnMap.set(qualName, m);
+      const effs = new Map<string, SourceSpan>();
+      const rawCalls: Array<{ callee: string; span: SourceSpan }> = [];
+      collectStmtsEffects(m.body, effs, rawCalls);
+      const resolvedCalls = rawCalls.map((c) => {
+        const bare = c.callee.startsWith('self.') ? c.callee.slice(5) : c.callee;
+        return methodNames.has(bare) ? { callee: `${contract.name}.${bare}`, span: c.span } : c;
+      });
+      directEffects.set(qualName, effs);
+      callGraph.set(qualName, resolvedCalls);
+    }
   }
 
   // Top-level script virtual node `__top__`
@@ -143,13 +160,13 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
     }
   }
 
-  // 4. Verify function-level `effects(...)` / `pure` contracts
+  // 4. Verify function-level & contract method `effects(...)` / `pure` contracts
   const fnAudits: FunctionEffectAudit[] = [];
-  for (const fn of module.functions) {
-    const infMap = transitive.get(fn.name)!;
+  const auditFnDecl = (name: string, fn: FnDecl, exported: boolean) => {
+    const infMap = transitive.get(name)!;
     const inferredList = Array.from(infMap.keys()).sort();
-    const directList = Array.from(directEffects.get(fn.name)!.keys()).sort();
-    const callees = Array.from(new Set(callGraph.get(fn.name)!.map((c) => c.callee)));
+    const directList = Array.from(directEffects.get(name)!.keys()).sort();
+    const callees = Array.from(new Set(callGraph.get(name)!.map((c) => c.callee)));
 
     if (fn.hasExplicitEffects) {
       for (const [eff, origin] of infMap.entries()) {
@@ -159,7 +176,7 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
           diagnostics.push({
             code: 'E_UNDECLARED_EFFECT',
             severity: 'error',
-            message: `Function '${fn.name}' performs effect '${eff}'${viaSuffix}, which is not declared in its effects(${fn.effects.join(', ')}) signature`,
+            message: `Function '${name}' performs effect '${eff}'${viaSuffix}, which is not declared in its effects(${fn.effects.join(', ')}) signature`,
             line: origin.span.line,
             column: origin.span.column,
             file: origin.span.file,
@@ -170,8 +187,8 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
     }
 
     fnAudits.push({
-      name: fn.name,
-      exported: fn.exported,
+      name,
+      exported,
       declaredEffects: [...fn.effects],
       hasExplicitEffects: fn.hasExplicitEffects,
       directEffects: directList,
@@ -179,6 +196,15 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
       isPure: inferredList.length === 0,
       callees,
     });
+  };
+
+  for (const fn of module.functions) {
+    auditFnDecl(fn.name, fn, fn.exported);
+  }
+  for (const contract of module.contracts || []) {
+    for (const m of contract.methods) {
+      auditFnDecl(`${contract.name}.${m.name}`, m, m.role !== 'helper');
+    }
   }
 
   // 5. Verify module-level `denies` and `requires` across ALL reachable/defined code
@@ -210,10 +236,12 @@ export function analyzeCapabilitiesAndEffects(module: SemanticModule): Capabilit
 
     // 5b. Check `requires`:
     // - If module explicitly wrote `requires [...]`, EVERY effect must be covered by `requires`.
-    // - Even if `requires` was omitted, privileged capabilities (`fs.*`, `net`, `db`, `time`, `crypto`, `env`)
-    //   MUST be explicitly declared in `requires`. (Only `console` is implicitly permitted in simple scripts.)
-    const isImplicitConsoleAllowed = eff === 'console' && requires.length === 0;
-    if (!isImplicitConsoleAllowed) {
+    // - Even if `requires` was omitted, privileged capabilities (`fs.*`, `net`, `db`, `time`, `crypto`, `env`, `token`)
+    //   MUST be explicitly declared in `requires`. (Only `console`, and contract-local `state`/`event`,
+    //   are implicitly permitted when no `requires` header is present.)
+    const isImplicitAllowed =
+      (eff === 'console' || eff === 'state' || eff === 'event') && requires.length === 0;
+    if (!isImplicitAllowed) {
       const covered = requires.some((r) => capabilityMatches(r, eff));
       if (!covered) {
         diagnostics.push({
@@ -299,6 +327,16 @@ export function auditLinkedModuleGraphCapabilities(
   return diagnostics;
 }
 
+function isSelfExpr(expr: SemanticExpr): boolean {
+  if (expr.kind === 'Identifier') return expr.name === 'self';
+  if (expr.kind === 'FieldAccessExpr' || expr.kind === 'IndexAccessExpr') return isSelfExpr(expr.object);
+  return false;
+}
+
+function recordDirectEffect(direct: Map<string, SourceSpan>, cap: string, span: SourceSpan): void {
+  if (!direct.has(cap)) direct.set(cap, span);
+}
+
 function collectStmtsEffects(
   stmts: SemanticStmt[],
   direct: Map<string, SourceSpan>,
@@ -313,8 +351,12 @@ function collectStmtsEffects(
         collectExprEffects(s.decl.init, direct, calls);
         break;
       case 'AssignStmt':
-        if (s.target.kind === 'FieldTarget') collectExprEffects(s.target.object, direct, calls);
+        if (s.target.kind === 'FieldTarget') {
+          if (isSelfExpr(s.target.object)) recordDirectEffect(direct, 'state', s.span);
+          collectExprEffects(s.target.object, direct, calls);
+        }
         if (s.target.kind === 'IndexTarget') {
+          if (isSelfExpr(s.target.object)) recordDirectEffect(direct, 'state', s.span);
           collectExprEffects(s.target.object, direct, calls);
           collectExprEffects(s.target.index, direct, calls);
         }
@@ -351,6 +393,14 @@ function collectStmtsEffects(
         collectStmtsEffects(s.tryBody, direct, calls);
         collectStmtsEffects(s.catchBody, direct, calls);
         break;
+      case 'EmitStmt':
+        recordDirectEffect(direct, 'event', s.span);
+        for (const a of s.args) collectExprEffects(a, direct, calls);
+        break;
+      case 'CheckFailStmt':
+        collectExprEffects(s.condition, direct, calls);
+        for (const a of s.args) collectExprEffects(a, direct, calls);
+        break;
       case 'BreakStmt':
       case 'ContinueStmt':
         break;
@@ -373,12 +423,25 @@ function collectExprEffects(
       break;
     case 'CallExpr': {
       for (const a of expr.args) collectExprEffects(a, direct, calls);
+      if (expr.callee === 'token.deposit' || expr.callee === 'token.transfer') {
+        recordDirectEffect(direct, 'token', expr.span);
+        break;
+      }
+      if (
+        (expr.callee === 'get' ||
+          expr.callee === 'set' ||
+          expr.callee === 'remove' ||
+          expr.callee === 'contains') &&
+        expr.args[0] &&
+        isSelfExpr(expr.args[0])
+      ) {
+        recordDirectEffect(direct, 'state', expr.span);
+        break;
+      }
       const std = lookupStdIntrinsic(expr.callee);
       if (std) {
         if (std.capability !== 'pure') {
-          if (!direct.has(std.capability)) {
-            direct.set(std.capability, expr.span);
-          }
+          recordDirectEffect(direct, std.capability, expr.span);
         }
       } else {
         calls.push({ callee: expr.callee, span: expr.span });
@@ -386,6 +449,9 @@ function collectExprEffects(
       break;
     }
     case 'FieldAccessExpr':
+      if (isSelfExpr(expr.object)) {
+        recordDirectEffect(direct, 'state', expr.span);
+      }
       collectExprEffects(expr.object, direct, calls);
       break;
     case 'IndexAccessExpr':

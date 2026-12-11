@@ -1,15 +1,18 @@
-import { SourceSpan, TypeNode } from '../core/ast-v2.ts';
+import { ContractFnRole, SourceSpan, TypeNode } from '../core/ast-v2.ts';
 
 export type SemanticType =
   | { kind: 'i64' }
   | { kind: 'f64' }
   | { kind: 'bool' }
   | { kind: 'str' }
+  | { kind: 'address' }
+  | { kind: 'signer' }
   | { kind: 'void' }
   | { kind: 'any' }
   | { kind: 'type_param'; name: string }
   | { kind: 'array'; element: SemanticType }
   | { kind: 'map'; key: SemanticType; value: SemanticType }
+  | { kind: 'state_map'; key: SemanticType; value: SemanticType }
   | { kind: 'result'; ok: SemanticType; err: SemanticType }
   | {
       kind: 'struct';
@@ -28,6 +31,8 @@ export const T_I64: SemanticType = { kind: 'i64' };
 export const T_F64: SemanticType = { kind: 'f64' };
 export const T_BOOL: SemanticType = { kind: 'bool' };
 export const T_STR: SemanticType = { kind: 'str' };
+export const T_ADDRESS: SemanticType = { kind: 'address' };
+export const T_SIGNER: SemanticType = { kind: 'signer' };
 export const T_VOID: SemanticType = { kind: 'void' };
 export const T_ANY: SemanticType = { kind: 'any' };
 
@@ -46,8 +51,10 @@ export interface FunctionSignature {
   moduleName: string;
   exported: boolean;
   isAsync: boolean;
+  role?: ContractFnRole;
+  isPayable?: boolean;
   typeParams: string[];
-  params: Array<{ name: string; type: SemanticType }>;
+  params: Array<{ name: string; type: SemanticType; isSigner?: boolean }>;
   returnType: SemanticType;
   declaredEffects: string[];
   hasExplicitEffects: boolean;
@@ -64,12 +71,18 @@ export function formatSemanticType(t: SemanticType): string {
     case 'void':
     case 'any':
       return t.kind;
+    case 'address':
+      return 'Address';
+    case 'signer':
+      return 'Signer<Address>';
     case 'type_param':
       return t.name;
     case 'array':
       return `Array<${formatSemanticType(t.element)}>`;
     case 'map':
       return `Map<${formatSemanticType(t.key)}, ${formatSemanticType(t.value)}>`;
+    case 'state_map':
+      return `StateMap<${formatSemanticType(t.key)}, ${formatSemanticType(t.value)}>`;
     case 'result':
       return `Result<${formatSemanticType(t.ok)}, ${formatSemanticType(t.err)}>`;
     case 'struct':
@@ -85,12 +98,17 @@ export function formatSemanticType(t: SemanticType): string {
 
 export function typesCompatible(expected: SemanticType, actual: SemanticType): boolean {
   if (expected.kind === 'any' || actual.kind === 'any') return true;
+  // Authenticated Signer<Address> satisfies a plain Address value position,
+  // while plain Address NEVER satisfies a Signer<Address> authority requirement.
+  if (expected.kind === 'address' && actual.kind === 'signer') return true;
   if (expected.kind !== actual.kind) return false;
   switch (expected.kind) {
     case 'i64':
     case 'f64':
     case 'bool':
     case 'str':
+    case 'address':
+    case 'signer':
     case 'void':
       return true;
     case 'type_param':
@@ -100,6 +118,10 @@ export function typesCompatible(expected: SemanticType, actual: SemanticType): b
     case 'map': {
       const am = actual as typeof expected;
       return typesCompatible(expected.key, am.key) && typesCompatible(expected.value, am.value);
+    }
+    case 'state_map': {
+      const as = actual as typeof expected;
+      return typesCompatible(expected.key, as.key) && typesCompatible(expected.value, as.value);
     }
     case 'result': {
       const ar = actual as typeof expected;
@@ -130,6 +152,12 @@ export function substituteTypeParams(
     case 'map':
       return {
         kind: 'map',
+        key: substituteTypeParams(type.key, bindings),
+        value: substituteTypeParams(type.value, bindings),
+      };
+    case 'state_map':
+      return {
+        kind: 'state_map',
         key: substituteTypeParams(type.key, bindings),
         value: substituteTypeParams(type.value, bindings),
       };
@@ -334,7 +362,8 @@ export function resolveTypeNode(
   structs: Map<string, SemanticType>,
   enums: Map<string, SemanticType>,
   typeParams: Set<string>,
-  diagnostics: SemanticDiagnostic[]
+  diagnostics: SemanticDiagnostic[],
+  allowStateMap = false
 ): SemanticType {
   switch (node.kind) {
     case 'InferredType':
@@ -349,6 +378,8 @@ export function resolveTypeNode(
           return T_BOOL;
         case 'str':
           return T_STR;
+        case 'address':
+          return T_ADDRESS;
         case 'void':
           return T_VOID;
         case 'any':
@@ -358,35 +389,60 @@ export function resolveTypeNode(
     case 'ArrayType':
       return {
         kind: 'array',
-        element: resolveTypeNode(node.elementType, structs, enums, typeParams, diagnostics),
+        element: resolveTypeNode(node.elementType, structs, enums, typeParams, diagnostics, false),
       };
     case 'MapType':
       return {
         kind: 'map',
-        key: resolveTypeNode(node.keyType, structs, enums, typeParams, diagnostics),
-        value: resolveTypeNode(node.valueType, structs, enums, typeParams, diagnostics),
+        key: resolveTypeNode(node.keyType, structs, enums, typeParams, diagnostics, false),
+        value: resolveTypeNode(node.valueType, structs, enums, typeParams, diagnostics, false),
       };
+    case 'StateMapType': {
+      const resolvedKey = resolveTypeNode(node.keyType, structs, enums, typeParams, diagnostics, false);
+      const resolvedVal = resolveTypeNode(node.valueType, structs, enums, typeParams, diagnostics, false);
+      if (!allowStateMap) {
+        diagnostics.push({
+          code: 'E_STATEMAP_OUTSIDE_CONTRACT',
+          severity: 'error',
+          message: `StateMap<${formatSemanticType(resolvedKey)}, ${formatSemanticType(resolvedVal)}> is only permitted as a field inside a contract's persistent 'state' block`,
+          line: node.span.line,
+          column: node.span.column,
+          file: node.span.file,
+        });
+      }
+      return {
+        kind: 'state_map',
+        key: resolvedKey,
+        value: resolvedVal,
+      };
+    }
     case 'ResultType':
       return {
         kind: 'result',
-        ok: resolveTypeNode(node.okType, structs, enums, typeParams, diagnostics),
-        err: resolveTypeNode(node.errType, structs, enums, typeParams, diagnostics),
+        ok: resolveTypeNode(node.okType, structs, enums, typeParams, diagnostics, false),
+        err: resolveTypeNode(node.errType, structs, enums, typeParams, diagnostics, false),
       };
     case 'NamedType': {
+      if (node.name === 'Address' || node.name === 'address') {
+        return T_ADDRESS;
+      }
+      if (node.name === 'Signer' || node.name === 'signer') {
+        return T_SIGNER;
+      }
       if (typeParams.has(node.name)) {
         return { kind: 'type_param', name: node.name };
       }
       const st = structs.get(node.name);
       if (st && st.kind === 'struct') {
         const resolvedArgs = node.typeArgs.map((a) =>
-          resolveTypeNode(a, structs, enums, typeParams, diagnostics)
+          resolveTypeNode(a, structs, enums, typeParams, diagnostics, false)
         );
         return { ...st, typeArgs: resolvedArgs };
       }
       const en = enums.get(node.name);
       if (en && en.kind === 'enum') {
         const resolvedArgs = node.typeArgs.map((a) =>
-          resolveTypeNode(a, structs, enums, typeParams, diagnostics)
+          resolveTypeNode(a, structs, enums, typeParams, diagnostics, false)
         );
         return { ...en, typeArgs: resolvedArgs };
       }

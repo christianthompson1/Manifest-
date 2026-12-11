@@ -19,6 +19,8 @@ export const SYNTAX_PROFILES: Record<SyntaxProfile, ProfileMetadata> = {
       'CONSTANT', 'LET', 'MUTABLE', 'SET', 'TO', 'FUNCTION', 'RETURN',
       'IF', 'ELSE', 'WHILE', 'FOR', 'EACH', 'IN', 'REPEAT', 'TIMES', 'BREAK', 'CONTINUE',
       'STRUCT', 'ENUM', 'TRAIT', 'MATCH', 'WHEN', 'TRY', 'SHOW', 'NEW', 'END',
+      'CONTRACT', 'STATE', 'ERROR', 'EVENT', 'EMIT', 'INIT', 'ENTRY', 'VIEW', 'PAYABLE',
+      'SIGNER', 'CHECK', 'FAIL', 'SELF',
       'AND', 'OR', 'NOT', 'TRUE', 'FALSE',
     ],
     filePragma: 'PROFILE beginner',
@@ -27,12 +29,14 @@ export const SYNTAX_PROFILES: Record<SyntaxProfile, ProfileMetadata> = {
     id: 'professional',
     name: 'Professional Profile',
     summary:
-      'Conventional brace-and-type syntax (module, import, export, requires, denies, const, let, let mut, fn, struct, enum, match, if/while/for).',
+      'Conventional brace-and-type syntax (module, import, export, requires, denies, const, let, let mut, fn, struct, enum, contract, match, if/while/for).',
     keywords: [
       'module', 'import', 'from', 'export', 'requires', 'provides', 'denies', 'effects',
       'const', 'let', 'mut', 'fn', 'async', 'await', 'return',
       'if', 'else', 'while', 'for', 'in', 'repeat', 'break', 'continue',
       'struct', 'enum', 'trait', 'match', 'try', 'catch', 'true', 'false',
+      'contract', 'state', 'error', 'event', 'emit', 'init', 'entry', 'view', 'payable',
+      'signer', 'check', 'fail', 'self',
     ],
     filePragma: 'profile professional;',
   },
@@ -70,7 +74,7 @@ export function detectSyntaxProfile(
     .replace(/"(?:\\.|[^"\\])*"/g, '""')
     .replace(/'(?:\\.|[^'\\])*'/g, "''");
 
-  // Unambiguous standalone Solana PROGRAM block
+  // Unambiguous standalone deprecated Solana PROGRAM block
   if (/^\s*PROGRAM\b/m.test(stripped)) {
     return 'beginner';
   }
@@ -84,7 +88,8 @@ export function detectSyntaxProfile(
     /^\s*module\s+[a-zA-Z0-9_.]+\s*;/m.test(stripped) ||
     /^\s*(?:requires|provides|denies)\s*\[/m.test(stripped) ||
     /^\s*(?:pub\s+)?(?:export\s+)?struct\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]+>)?\s*\{/m.test(stripped) ||
-    /^\s*(?:pub\s+)?(?:export\s+)?enum\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]+>)?\s*\{/m.test(stripped)
+    /^\s*(?:pub\s+)?(?:export\s+)?enum\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]+>)?\s*\{/m.test(stripped) ||
+    /^\s*(?:pub\s+)?(?:export\s+)?contract\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/m.test(stripped)
   ) {
     return 'professional';
   }
@@ -123,6 +128,10 @@ export function normalizePrimitiveTypeName(raw: string): string {
     case 'Unit':
     case 'VOID':
       return 'void';
+    case 'address':
+    case 'Address':
+    case 'ADDRESS':
+      return 'address';
     case 'List':
     case 'LIST':
     case 'Array':
@@ -131,6 +140,9 @@ export function normalizePrimitiveTypeName(raw: string): string {
     case 'MAP':
     case 'Dict':
       return 'Map';
+    case 'StateMap':
+    case 'STATE_MAP':
+      return 'StateMap';
     default:
       return raw;
   }

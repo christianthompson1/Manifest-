@@ -19,6 +19,8 @@ import {
   T_VOID,
 } from '../semantics/types.ts';
 import {
+  ContractMIR,
+  MIRContractMethod,
   MIREnum,
   MIRExpr,
   MIRFunction,
@@ -37,6 +39,12 @@ interface LocalScopeBinding {
   mutable: boolean;
 }
 
+interface ContractLoweringInfo {
+  name: string;
+  stateFieldIndexByName: Map<string, { index: number; type: SemanticType }>;
+  methodNames: Set<string>;
+}
+
 class FunctionLoweringContext {
   public locals: MIRLocal[] = [];
   private scopes: Array<Map<string, LocalScopeBinding>> = [new Map()];
@@ -50,7 +58,8 @@ class FunctionLoweringContext {
     private readonly enumsByName: Map<string, MIREnum>,
     private readonly fnReturnTypes: Map<string, SemanticType>,
     private readonly exprTypes: WeakMap<SemanticExpr, SemanticType>,
-    public readonly diagnostics: any[] = []
+    public readonly diagnostics: any[] = [],
+    private readonly contractInfo?: ContractLoweringInfo
   ) {}
 
   public pushScope(): void {
@@ -202,6 +211,21 @@ class FunctionLoweringContext {
           });
         } else if (stmt.target.kind === 'FieldTarget') {
           const fieldTarget = stmt.target;
+          if (
+            this.contractInfo &&
+            fieldTarget.object.kind === 'Identifier' &&
+            fieldTarget.object.name === 'self'
+          ) {
+            const sf = this.contractInfo.stateFieldIndexByName.get(fieldTarget.field);
+            out.push({
+              kind: 'ContractStateSet',
+              fieldName: fieldTarget.field,
+              fieldIndex: sf ? sf.index : 0,
+              value: val,
+              span: stmt.span,
+            });
+            break;
+          }
           const obj = this.lowerExpr(fieldTarget.object);
           const stName = obj.type.kind === 'struct' ? obj.type.name : '';
           const st = this.structsByName.get(stName);
@@ -216,6 +240,22 @@ class FunctionLoweringContext {
             span: stmt.span,
           });
         } else if (stmt.target.kind === 'IndexTarget') {
+          if (
+            this.contractInfo &&
+            stmt.target.object.kind === 'FieldAccessExpr' &&
+            stmt.target.object.object.kind === 'Identifier' &&
+            stmt.target.object.object.name === 'self'
+          ) {
+            const idx = this.lowerExpr(stmt.target.index);
+            out.push({
+              kind: 'StateMapSet',
+              fieldName: stmt.target.object.field,
+              key: idx,
+              value: val,
+              span: stmt.span,
+            });
+            break;
+          }
           const obj = this.lowerExpr(stmt.target.object);
           const idx = this.lowerExpr(stmt.target.index);
           if (obj.type.kind === 'map') {
@@ -240,6 +280,60 @@ class FunctionLoweringContext {
       }
 
       case 'ExprStmt': {
+        if (stmt.expr.kind === 'CallExpr') {
+          const call = stmt.expr;
+          if (call.callee === 'token.deposit' && call.args.length === 2) {
+            out.push({
+              kind: 'TokenDeposit',
+              from: this.lowerExpr(call.args[0]),
+              amount: this.lowerExpr(call.args[1]),
+              span: stmt.span,
+            });
+            break;
+          }
+          if (call.callee === 'token.transfer' && call.args.length === 2) {
+            out.push({
+              kind: 'TokenTransfer',
+              to: this.lowerExpr(call.args[0]),
+              amount: this.lowerExpr(call.args[1]),
+              span: stmt.span,
+            });
+            break;
+          }
+          if (
+            this.contractInfo &&
+            call.callee === 'set' &&
+            call.args.length === 3 &&
+            call.args[0].kind === 'FieldAccessExpr' &&
+            call.args[0].object.kind === 'Identifier' &&
+            call.args[0].object.name === 'self'
+          ) {
+            out.push({
+              kind: 'StateMapSet',
+              fieldName: call.args[0].field,
+              key: this.lowerExpr(call.args[1]),
+              value: this.lowerExpr(call.args[2]),
+              span: stmt.span,
+            });
+            break;
+          }
+          if (
+            this.contractInfo &&
+            call.callee === 'remove' &&
+            call.args.length === 2 &&
+            call.args[0].kind === 'FieldAccessExpr' &&
+            call.args[0].object.kind === 'Identifier' &&
+            call.args[0].object.name === 'self'
+          ) {
+            out.push({
+              kind: 'StateMapRemove',
+              fieldName: call.args[0].field,
+              key: this.lowerExpr(call.args[1]),
+              span: stmt.span,
+            });
+            break;
+          }
+        }
         out.push({
           kind: 'ExprStmt',
           expr: this.lowerExpr(stmt.expr),
@@ -588,6 +682,44 @@ class FunctionLoweringContext {
         });
         throw err;
       }
+
+      case 'EmitStmt': {
+        out.push({
+          kind: 'EmitEvent',
+          eventName: stmt.eventName,
+          args: stmt.args.map((a) => this.lowerExpr(a)),
+          span: stmt.span,
+        });
+        break;
+      }
+
+      case 'CheckFailStmt': {
+        // Evaluate condition once into an immutable temp slot before branching
+        const condExpr = this.lowerExpr(stmt.condition);
+        const condTemp = this.allocTemp('check_cond', T_BOOL, stmt.condition.span);
+        out.push({
+          kind: 'StoreLocal',
+          slot: condTemp.slot,
+          name: condTemp.name,
+          isDeclaration: true,
+          value: condExpr,
+          span: stmt.condition.span,
+        });
+        out.push({
+          kind: 'CheckFail',
+          condition: {
+            kind: 'LoadLocal',
+            slot: condTemp.slot,
+            name: condTemp.name,
+            type: T_BOOL,
+            span: stmt.condition.span,
+          },
+          errorName: stmt.errorName,
+          args: stmt.args.map((a) => this.lowerExpr(a)),
+          span: stmt.span,
+        });
+        break;
+      }
     }
   }
 
@@ -671,6 +803,24 @@ class FunctionLoweringContext {
         };
 
       case 'IndexAccessExpr': {
+        if (
+          this.contractInfo &&
+          expr.object.kind === 'FieldAccessExpr' &&
+          expr.object.object.kind === 'Identifier' &&
+          expr.object.object.name === 'self'
+        ) {
+          const idx = this.lowerExpr(expr.index);
+          const sf = this.contractInfo.stateFieldIndexByName.get(expr.object.field);
+          if (sf && sf.type.kind === 'state_map') {
+            return {
+              kind: 'StateMapGet',
+              fieldName: expr.object.field,
+              key: idx,
+              type: sf.type.value,
+              span: expr.span,
+            };
+          }
+        }
         const obj = this.lowerExpr(expr.object);
         const idx = this.lowerExpr(expr.index);
         if (obj.type.kind === 'map') {
@@ -692,6 +842,20 @@ class FunctionLoweringContext {
       }
 
       case 'FieldAccessExpr': {
+        if (
+          this.contractInfo &&
+          expr.object.kind === 'Identifier' &&
+          expr.object.name === 'self'
+        ) {
+          const sf = this.contractInfo.stateFieldIndexByName.get(expr.field);
+          return {
+            kind: 'ContractStateGet',
+            fieldName: expr.field,
+            fieldIndex: sf ? sf.index : 0,
+            type: sf ? sf.type : inferred,
+            span: expr.span,
+          };
+        }
         const obj = this.lowerExpr(expr.object);
         if (obj.type.kind === 'array' && expr.field === 'length') {
           return {
@@ -754,6 +918,36 @@ class FunctionLoweringContext {
       }
 
       case 'CallExpr': {
+        // StateMap expression calls (`self.balances.get(k)` / `self.balances.contains(k)`)
+        if (
+          this.contractInfo &&
+          (expr.callee === 'get' || expr.callee === 'contains') &&
+          expr.args.length === 2 &&
+          expr.args[0].kind === 'FieldAccessExpr' &&
+          expr.args[0].object.kind === 'Identifier' &&
+          expr.args[0].object.name === 'self'
+        ) {
+          const fieldName = expr.args[0].field;
+          const sf = this.contractInfo.stateFieldIndexByName.get(fieldName);
+          const keyExpr = this.lowerExpr(expr.args[1]);
+          if (expr.callee === 'get') {
+            return {
+              kind: 'StateMapGet',
+              fieldName,
+              key: keyExpr,
+              type: sf && sf.type.kind === 'state_map' ? sf.type.value : inferred,
+              span: expr.span,
+            };
+          }
+          return {
+            kind: 'StateMapContains',
+            fieldName,
+            key: keyExpr,
+            type: T_BOOL,
+            span: expr.span,
+          };
+        }
+
         const args = expr.args.map((a) => this.lowerExpr(a));
 
         // Direct VM instruction intrinsics
@@ -854,10 +1048,18 @@ class FunctionLoweringContext {
           };
         }
 
-        const retType = this.fnReturnTypes.get(expr.callee) || inferred;
+        let calleeName = expr.callee;
+        let retType = this.fnReturnTypes.get(calleeName) || inferred;
+        if (this.contractInfo) {
+          const bare = calleeName.startsWith('self.') ? calleeName.slice(5) : calleeName;
+          if (this.contractInfo.methodNames.has(bare)) {
+            calleeName = bare;
+            retType = this.fnReturnTypes.get(`${this.contractInfo.name}.${bare}`) || retType;
+          }
+        }
         return {
           kind: 'CallFunction',
-          callee: expr.callee,
+          callee: calleeName,
           args,
           type: retType,
           span: expr.span,
@@ -1213,6 +1415,105 @@ export function buildTypedIR(
     entryFunction = functions[0].name;
   }
 
+  // Lower contract declarations into ContractMIR
+  const contracts: ContractMIR[] = [];
+  for (const c of module.contracts || []) {
+    const cInfo = typeCheck.contracts?.get(c.name);
+    const stateFieldIndexByName = new Map<string, { index: number; type: SemanticType }>();
+    const stateFields = c.stateFields.map((sf, idx) => {
+      const semField = cInfo?.stateFields.find((x) => x.name === sf.name);
+      const fType = semField?.type || T_ANY;
+      stateFieldIndexByName.set(sf.name, { index: idx, type: fType });
+      return {
+        name: sf.name,
+        index: idx,
+        type: fType,
+        defaultInit: sf.init ? initCtx.lowerExpr(sf.init) : undefined,
+        span: sf.span,
+      };
+    });
+
+    const contractLowerInfo: ContractLoweringInfo = {
+      name: c.name,
+      stateFieldIndexByName,
+      methodNames: new Set(c.methods.map((m) => m.name)),
+    };
+
+    const errors = c.errors.map((err) => {
+      const errSem = cInfo?.errors.get(err.name);
+      return {
+        name: err.name,
+        fields: errSem ? errSem.fields : err.fields.map((f) => ({ name: f.name, type: T_ANY })),
+        span: err.span,
+      };
+    });
+
+    const events = c.events.map((ev) => {
+      const evSem = cInfo?.events.get(ev.name);
+      return {
+        name: ev.name,
+        fields: evSem ? evSem.fields : ev.fields.map((f) => ({ name: f.name, type: T_ANY })),
+        span: ev.span,
+      };
+    });
+
+    const methods: MIRContractMethod[] = c.methods.map((m) => {
+      const sig = typeCheck.functions.get(`${c.name}.${m.name}`);
+      const retType = sig ? sig.returnType : T_VOID;
+      const ctx = new FunctionLoweringContext(
+        m.name,
+        retType,
+        globalsByName,
+        structsByName,
+        enumsByName,
+        fnReturnTypes,
+        typeCheck.exprTypes,
+        [],
+        contractLowerInfo
+      );
+
+      const params: MIRLocal[] = [];
+      const signerParams: string[] = [];
+      for (let i = 0; i < m.params.length; i++) {
+        const p = m.params[i];
+        if (p.isSigner) signerParams.push(p.name);
+        const pType = sig?.params[i]?.type || T_ANY;
+        const slot = ctx.allocLocal(p.name, pType, false, true, p.span, true);
+        params.push(ctx.locals[slot]);
+      }
+
+      const body = ctx.lowerBlock(m.body);
+      ensureTrailingReturn(body, retType, m.span);
+
+      return {
+        name: m.name,
+        exported: m.role !== 'helper',
+        isAsync: m.isAsync,
+        isEntry: m.role === 'entry',
+        isSynthetic: false,
+        role: m.role,
+        isPayable: m.isPayable,
+        signerParams,
+        params,
+        locals: ctx.locals,
+        returnType: retType,
+        effects: fnEffectsMap.get(`${c.name}.${m.name}`) || [],
+        body,
+        span: m.span,
+      };
+    });
+
+    contracts.push({
+      name: c.name,
+      exported: c.exported,
+      stateFields,
+      errors,
+      events,
+      methods,
+      span: c.span,
+    });
+  }
+
   // Ensure module `requires` in MIR reflects either explicit `requires` or inferred non-denied effects
   // (after CapabilityAnalyzer has already validated policy compliance!)
   const explicitReqs = new Set(capabilityAudit.declaredRequires);
@@ -1234,6 +1535,7 @@ export function buildTypedIR(
     denies: [...capabilityAudit.declaredDenies],
     structs,
     enums,
+    contracts,
     globals,
     functions,
     entryFunction,

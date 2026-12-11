@@ -237,6 +237,165 @@ export const AUTHORITATIVE_FOREIGN_INTEGRATIONS: readonly ForeignIntegrationDesc
   },
 ];
 
+export type ForeignLanguageTargetId =
+  | 'javascript'
+  | 'typescript'
+  | 'python'
+  | 'csharp'
+  | 'java'
+  | 'lua'
+  | 'c_cpp'
+  | 'rust'
+  | 'wasm'
+  | 'http_rpc';
+
+export interface ForeignLanguageInteropSpec {
+  id: ForeignLanguageTargetId;
+  displayName: string;
+  boundaryCategory: ForeignIntegrationCategory;
+  isolation: ForeignIsolationMechanism;
+  marshalingFormat: string;
+  abiOrProtocol: string;
+  capabilityRequired: string[];
+  determinismGuarantee: 'outside-mvm-non-deterministic' | 'wasm-bounded-non-authoritative';
+  browserAvailable: boolean;
+  cliServerAvailable: boolean;
+  honestStatus: string;
+}
+
+export const FOREIGN_LANGUAGE_INTEROP_MATRIX: readonly ForeignLanguageInteropSpec[] = [
+  {
+    id: 'javascript',
+    displayName: 'JavaScript (Browser / Node VM)',
+    boundaryCategory: 'browser-js',
+    isolation: 'worker',
+    marshalingFormat: 'JSON / structured clone across worker or iframe postMessage',
+    abiOrProtocol: 'EscapeHatchContract worker / DOM iframe bridge',
+    capabilityRequired: ['ui', 'console'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: true,
+    cliServerAvailable: true,
+    honestStatus: 'Implemented in isolated node:vm / Web Worker / sandboxed iframe.',
+  },
+  {
+    id: 'typescript',
+    displayName: 'TypeScript (ESM Transpile)',
+    boundaryCategory: 'nodejs-pkg',
+    isolation: 'worker',
+    marshalingFormat: 'UTF-8 source transpile via esbuild into ES2022 JS',
+    abiOrProtocol: 'POST /api/web/transpile-ts -> sandboxed browser/worker bundle',
+    capabilityRequired: ['process', 'ui'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Implemented via server/CLI esbuild transform; not bundled directly inside browser chunk.',
+  },
+  {
+    id: 'python',
+    displayName: 'Python (CPython)',
+    boundaryCategory: 'external-runtime',
+    isolation: 'subprocess',
+    marshalingFormat: 'Length-bounded JSON stdin/stdout envelope',
+    abiOrProtocol: 'EscapeHatch subprocess boundary (host python3 required)',
+    capabilityRequired: ['process'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Boundary & schema validated fail-closed; requires external host python3 in CLI/server.',
+  },
+  {
+    id: 'csharp',
+    displayName: 'C# (.NET)',
+    boundaryCategory: 'external-runtime',
+    isolation: 'subprocess',
+    marshalingFormat: 'Length-bounded JSON stdin/stdout envelope or WASI/WASM',
+    abiOrProtocol: 'EscapeHatch subprocess or JSON-RPC external host boundary',
+    capabilityRequired: ['process'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Boundary & schema validated; requires external .NET runtime on host.',
+  },
+  {
+    id: 'java',
+    displayName: 'Java (JVM)',
+    boundaryCategory: 'external-runtime',
+    isolation: 'subprocess',
+    marshalingFormat: 'Length-bounded JSON stdin/stdout envelope',
+    abiOrProtocol: 'EscapeHatch subprocess or external service JSON-RPC bridge',
+    capabilityRequired: ['process'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Boundary & schema validated; requires external JVM on host.',
+  },
+  {
+    id: 'lua',
+    displayName: 'Lua (Embedded / Subprocess)',
+    boundaryCategory: 'external-runtime',
+    isolation: 'subprocess',
+    marshalingFormat: 'JSON stdin/stdout or compiled Lua-in-WASM module',
+    abiOrProtocol: 'EscapeHatch subprocess or WASM linear-memory import contract',
+    capabilityRequired: ['process'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Boundary & schema validated; executes via host subprocess or user-supplied .wasm build.',
+  },
+  {
+    id: 'c_cpp',
+    displayName: 'C / C++ (Native FFI / WASM)',
+    boundaryCategory: 'native-ffi',
+    isolation: 'subprocess',
+    marshalingFormat: 'Explicit ABI scalars / UTF-8 JSON IPC or WASM linear memory',
+    abiOrProtocol: 'External process/FFI host adapter or compiled .wasm module',
+    capabilityRequired: ['process'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Refused inside browser sandbox; supported via CLI host process or WASM target.',
+  },
+  {
+    id: 'rust',
+    displayName: 'Rust (Native Crate / WASM)',
+    boundaryCategory: 'native-ffi',
+    isolation: 'subprocess',
+    marshalingFormat: 'Typed Rust structs / checked primitives / WASM ABI',
+    abiOrProtocol: 'Native target source lowering (`native-target`) or compiled .wasm module',
+    capabilityRequired: ['process', 'fs.write'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: false,
+    cliServerAvailable: true,
+    honestStatus: 'Source lowering implemented; host binary build requires installed rustc.',
+  },
+  {
+    id: 'wasm',
+    displayName: 'WebAssembly (.wasm)',
+    boundaryCategory: 'wasm-module',
+    isolation: 'wasm-sandbox',
+    marshalingFormat: 'i32/i64/f64 ABI scalars + bounded WebAssembly.Memory pages',
+    abiOrProtocol: 'W3C WebAssembly.instantiate with SHA-256 verification & import allowlist',
+    capabilityRequired: [],
+    determinismGuarantee: 'wasm-bounded-non-authoritative',
+    browserAvailable: true,
+    cliServerAvailable: true,
+    honestStatus: 'Implemented in browser, CLI, and server via isolated wasm-sandbox.',
+  },
+  {
+    id: 'http_rpc',
+    displayName: 'HTTP / JSON-RPC Service',
+    boundaryCategory: 'http-rpc',
+    isolation: 'external-service',
+    marshalingFormat: 'UTF-8 JSON over HTTPS/HTTP with size/timeout caps',
+    abiOrProtocol: 'Allowlisted server proxy (/api/solana/rpc) or CLI net adapter',
+    capabilityRequired: ['net'],
+    determinismGuarantee: 'outside-mvm-non-deterministic',
+    browserAvailable: true,
+    cliServerAvailable: true,
+    honestStatus: 'Implemented via allowlisted server proxy and capability-checked HTTP fetcher.',
+  },
+];
+
 function checkSchemaValue(
   fieldName: string,
   val: unknown,

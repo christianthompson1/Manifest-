@@ -200,6 +200,14 @@ export function compileMIRToWasm(mir: MIRModule): WasmTargetBuildResult {
     return { success: false, validated: false, diagnostics };
   };
 
+  if (mir.contracts && mir.contracts.length > 0) {
+    return fail(
+      `Contract '${mir.contracts[0].name}' is not supported by the direct standalone WebAssembly target.`,
+      mir.contracts[0].span.line,
+      mir.contracts[0].span.column,
+      'E_WASM_UNSUPPORTED_CONTRACT'
+    );
+  }
   if (mir.structs.length > 0) {
     return fail(`Direct WebAssembly target does not support heap struct '${mir.structs[0].name}' yet`);
   }

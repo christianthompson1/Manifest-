@@ -68,3 +68,15 @@ Compile-time checks alone are insufficient when executing precompiled `.mbc` bin
 1. **Strict Null-Origin Preview (`<iframe sandbox="allow-scripts">`)**: Preview code runs in an opaque origin isolated from the Manifest Studio host origin. Communication uses structured `window.postMessage` payloads filtered by message type.
 2. **Web-JS Network Lockdown**: When compiling a v1.0 module to `web-js` without the `net` capability, `compileMIRToWebJS` injects an immediate runtime guard disabling `fetch`, `XMLHttpRequest`, `WebSocket`, and `EventSource` before module code runs.
 3. **Server-Side Secret Isolation (`server.ts`)**: `HELIUS_API_KEY` is read exclusively in the Express backend (`/api/solana/rpc`) and is never exposed in `VITE_*` client environment variables.
+
+---
+
+## 5. Unified Contract Security & Atomic Transaction Semantics (Stage 12)
+
+1. **Contract Capabilities (`state`, `token`, `event`)**:
+   - Persistent `self` / `StateMap` access requires `state`; `token.deposit` / `token.transfer` requires `token`; `emit` requires `event`.
+   - `denies [token]` or `denies [state]` / `denies [event]` overrides `requires` and `provides` (`E_CAP_DENIED`), blocking unauthorized asset transfers or storage mutation across the entire call graph.
+2. **Signer Anti-Forgery (`Signer<Address>` -> `E_SIGNER_FORGERY`)**: Plain `Address` variables cannot satisfy a parameter expecting `Signer<Address>`, and `ContractExecutionSession` / EVM / TON / Solana / Move runtimes verify transaction caller authorization before entering `signer`-guarded methods.
+3. **Read-Only `view` & `payable` Separation**: `TypeChecker` rejects any persistent write, `StateMap.set`/`remove`, `emit`, `token.*` call, or mutating helper invocation inside `view fn` (`E_VIEW_MUTATION`), and rejects `token.deposit` outside `payable entry fn` (`E_NOT_PAYABLE`).
+4. **Atomic Revert & Snapshot Rollback (`check ... else fail`)**: Any failed `check ... else fail`, `E_INSUFFICIENT_CONTRACT_BALANCE`, `E_INSUFFICIENT_ATTACHED_VALUE`, `E_ALREADY_INITIALIZED`, or integer overflow aborts the transaction immediately and rolls back all contract state fields, `StateMap` entries, token balances, and emitted event logs to their pre-call snapshot.
+

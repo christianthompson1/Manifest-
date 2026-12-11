@@ -65,6 +65,12 @@ function validateWebJsExpr(expr: MIRExpr, mir: MIRModule, diagnostics: SemanticD
       else if ('target' in expr) validateWebJsExpr(expr.target, mir, diagnostics);
       else if ('object' in expr) validateWebJsExpr(expr.object, mir, diagnostics);
       return;
+    case 'ContractStateGet':
+      return;
+    case 'StateMapGet':
+    case 'StateMapContains':
+      validateWebJsExpr(expr.key, mir, diagnostics);
+      return;
     case 'Binary':
       validateWebJsExpr(expr.left, mir, diagnostics);
       validateWebJsExpr(expr.right, mir, diagnostics);
@@ -193,6 +199,31 @@ function validateWebJsStmt(stmt: MIRStmt, mir: MIRModule, diagnostics: SemanticD
         for (const s of arm.body) validateWebJsStmt(s, mir, diagnostics);
       }
       return;
+    case 'ContractStateSet':
+      validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'StateMapSet':
+      validateWebJsExpr(stmt.key, mir, diagnostics);
+      validateWebJsExpr(stmt.value, mir, diagnostics);
+      return;
+    case 'StateMapRemove':
+      validateWebJsExpr(stmt.key, mir, diagnostics);
+      return;
+    case 'EmitEvent':
+      for (const a of stmt.args) validateWebJsExpr(a, mir, diagnostics);
+      return;
+    case 'CheckFail':
+      validateWebJsExpr(stmt.condition, mir, diagnostics);
+      for (const a of stmt.args) validateWebJsExpr(a, mir, diagnostics);
+      return;
+    case 'TokenDeposit':
+      validateWebJsExpr(stmt.from, mir, diagnostics);
+      validateWebJsExpr(stmt.amount, mir, diagnostics);
+      return;
+    case 'TokenTransfer':
+      validateWebJsExpr(stmt.to, mir, diagnostics);
+      validateWebJsExpr(stmt.amount, mir, diagnostics);
+      return;
     default:
       assertNever(stmt, 'MIRStmt');
   }
@@ -204,6 +235,16 @@ function validateWebJsStmt(stmt: MIRStmt, mir: MIRModule, diagnostics: SemanticD
  */
 export function compileMIRToWebJS(mir: MIRModule): WebJsBuildResult {
   const diagnostics: SemanticDiagnostic[] = [];
+  if (mir.contracts && mir.contracts.length > 0) {
+    diagnostics.push({
+      code: 'E_WEBJS_UNSUPPORTED_CONTRACT',
+      severity: 'error',
+      message: `Contract '${mir.contracts[0].name}' cannot be compiled to general-purpose JavaScript/Web target.`,
+      line: mir.contracts[0].span.line,
+      column: mir.contracts[0].span.column,
+      hint: 'Compile stateful contracts with MVM (.mbc), Solana (SBF), EVM Solidity, Move, or TON Tact.',
+    });
+  }
   for (const r of mir.requires) {
     for (const d of mir.denies) {
       if (capabilityOverlaps(r, d)) {
@@ -696,6 +737,14 @@ function emitJsStmt(stmt: MIRStmt, indent: string, out: string[], sourceMap: Sou
       });
       break;
     }
+    case 'ContractStateSet':
+    case 'StateMapSet':
+    case 'StateMapRemove':
+    case 'EmitEvent':
+    case 'CheckFail':
+    case 'TokenDeposit':
+    case 'TokenTransfer':
+      throw new Error(`Contract statement '${stmt.kind}' is unsupported on web-js target`);
     default:
       assertNever(stmt, 'MIRStmt');
   }
@@ -775,6 +824,10 @@ function emitJsExpr(expr: MIRExpr): string {
       return `({ __enum: ${JSON.stringify(expr.enumName)}, variant: ${JSON.stringify(expr.variantName)}, tag: ${expr.variantTag}, payload: [${expr.args.map(emitJsExpr).join(', ')}] })`;
     case 'TryPropagate':
       return `((__r) => { if (__r && __r.tag === 1) throw new Error(__m_fmt(__r)); return __r ? __r.payload[0] : __r; })(${emitJsExpr(expr.operand)})`;
+    case 'ContractStateGet':
+    case 'StateMapGet':
+    case 'StateMapContains':
+      throw new Error(`Contract expression '${expr.kind}' is unsupported on web-js target`);
     default:
       assertNever(expr, 'MIRExpr');
   }

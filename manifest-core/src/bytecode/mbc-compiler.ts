@@ -133,6 +133,8 @@ function encodeTypeTag(t: SemanticType): number {
     case 'enum':
     case 'result':
       return 8;
+    case 'address':
+      return 4;
     default:
       return 9;
   }
@@ -552,6 +554,13 @@ export function compileMIRToMbc(mir: MIRModule): CompiledMbcResult {
           currentStack = baseH + 1;
           break;
         }
+        case 'ContractStateGet':
+        case 'StateMapGet':
+        case 'StateMapContains': {
+          throw new Error(
+            `Contract expression '${expr.kind}' cannot be lowered into stateless top-level MVM function bytecode; use ContractExecutionSession.`
+          );
+        }
       }
     };
 
@@ -770,6 +779,17 @@ export function compileMIRToMbc(mir: MIRModule): CompiledMbcResult {
           }
           currentStack = savedStack;
           return hasWildcard && allArmsTerminated;
+        }
+        case 'ContractStateSet':
+        case 'StateMapSet':
+        case 'StateMapRemove':
+        case 'EmitEvent':
+        case 'CheckFail':
+        case 'TokenDeposit':
+        case 'TokenTransfer': {
+          throw new Error(
+            `Contract statement '${stmt.kind}' cannot be lowered into stateless top-level MVM function bytecode; use ContractExecutionSession.`
+          );
         }
       }
     };

@@ -30,6 +30,7 @@ import {
   decodeMbcContainer,
   resolveCompilerTarget,
   capabilityCovers,
+  ContractExecutionSession,
 } from '../../../manifest-core/src/index.ts';
 import { SolanaSimulator } from '../../../manifest-core/src/solana/solana-simulator.ts';
 
@@ -580,8 +581,25 @@ export class ManifestExecutionProvider implements ExecutionProvider {
     }
 
     // ------------------------------------------------------------------------
-    // Target 1: Rust Manifest Virtual Machine (.mbc)
+    // Target 1: Rust Manifest Virtual Machine (.mbc) & Stage 12 Contract Session
     // ------------------------------------------------------------------------
+    const hasCanonicalContracts =
+      Array.isArray(pipelineRes.ir?.contracts) && pipelineRes.ir.contracts.length > 0;
+    const hasEntryFn = Boolean(
+      pipelineRes.ir?.entryFunction ||
+        pipelineRes.ir?.functions?.some((f: any) => f.name === 'main')
+    );
+
+    if (effectiveTarget === 'mvm' && hasCanonicalContracts && !hasEntryFn) {
+      return this.executeCanonicalContractOnMvmSession(
+        runId,
+        entryFile.path,
+        pipelineRes,
+        workspaceFiles,
+        startTime
+      );
+    }
+
     if (effectiveTarget === 'mvm' && pipelineRes.mbcBytes) {
       return this.executeBytesOnRustMvm(
         runId,
@@ -649,6 +667,71 @@ export class ManifestExecutionProvider implements ExecutionProvider {
     // ------------------------------------------------------------------------
     if (effectiveTarget === 'solana-sbf' || effectiveTarget === 'solana' || effectiveTarget === 'anchor') {
       const solanaProgram = pipelineRes.ir?.solanaProgram;
+      const canonicalContract = pipelineRes.ir?.contracts?.[0];
+      if (!solanaProgram && canonicalContract) {
+        const hostCaps = new Set(['console', 'crypto', 'state', 'token', 'event']);
+        const reqs: string[] = Array.isArray(pipelineRes.ir?.requires) ? pipelineRes.ir.requires : [];
+        const denies: string[] = Array.isArray(pipelineRes.ir?.denies) ? pipelineRes.ir.denies : [];
+        const granted = reqs.filter(
+          (c) =>
+            Array.from(hostCaps).some((hc) => capabilityCovers(hc, c)) &&
+            !denies.some((d) => capabilityCovers(d, c))
+        );
+        const session = new ContractExecutionSession(pipelineRes.ir, canonicalContract.name, {
+          grantedCapabilities: granted,
+          virtualFiles: workspaceFiles,
+        });
+        let simStepSummary = `Anchor Rust & IDL generated for canonical contract "${canonicalContract.name}"`;
+        const zeroArgInit = canonicalContract.methods.find(
+          (m: any) => m.role === 'init' && m.params.length === 0
+        );
+        if (zeroArgInit) {
+          const initRes = session.callMethod(zeroArgInit.name, {
+            args: [],
+            sender: 'ManifestHost11111111111111111111111111111111',
+          });
+          simStepSummary = initRes.ok
+            ? `Anchor Rust generated; executed init "${zeroArgInit.name}" in ContractExecutionSession`
+            : `Anchor init "${zeroArgInit.name}" reverted: ${initRes.error}`;
+        }
+        const durationMs = Math.round(performance.now() - startTime);
+        return {
+          runId,
+          timestamp: Date.now(),
+          success: true,
+          providerId: this.id,
+          projectKind: 'manifest',
+          previewKind: 'terminal-output',
+          resolvedEntryPath: entryFile.path,
+          targetId: 'solana-sbf',
+          targetStatus: 'available-with-limitations',
+          syntaxProfile: pipelineRes.syntaxProfile,
+          previewHtml: this.generateSolanaPreviewHtml(
+            entryFile.path,
+            { programName: canonicalContract.name },
+            simStepSummary,
+            pipelineRes.outputCode || '',
+            {
+              contract_state: {
+                data: session.getStateSnapshot(),
+              },
+            }
+          ),
+          outputCode: pipelineRes.outputCode,
+          ir: pipelineRes.ir,
+          irText: pipelineRes.irText,
+          capabilityAudit: pipelineRes.capabilityAudit,
+          artifacts: pipelineRes.artifacts,
+          diagnostics: pipelineRes.diagnostics,
+          logs: [
+            `[Solana Backend] Generated Anchor Rust & IDL for canonical contract "${canonicalContract.name}" in ${durationMs}ms`,
+            `[Contract Session] ${simStepSummary}`,
+            `[Toolchain Info] Binary .so compilation requires external \`cargo-build-sbf\` / \`anchor\`.`,
+          ],
+          durationMs,
+        };
+      }
+
       const sim = new SolanaSimulator(solanaProgram);
       sim.initializeDefaultAccounts();
       const firstIx = solanaProgram?.instructions?.[0];
@@ -1027,6 +1110,144 @@ export class ManifestExecutionProvider implements ExecutionProvider {
       artifacts: pipelineRes?.artifacts,
       diagnostics: pipelineRes?.diagnostics || [],
       logs,
+      durationMs,
+    };
+  }
+
+  private async executeCanonicalContractOnMvmSession(
+    runId: string,
+    entryPath: string,
+    pipelineRes: any,
+    workspaceFiles: Record<string, string>,
+    startTime: number
+  ): Promise<UnifiedExecutionResult> {
+    const mir = pipelineRes.ir;
+    const contract = mir.contracts[0];
+    const reqs: string[] = Array.isArray(mir.requires) ? mir.requires : [];
+    const denies: string[] = Array.isArray(mir.denies) ? mir.denies : [];
+    const hostPermittedCaps = new Set(['console', 'crypto', 'state', 'token', 'event']);
+    const consoleDenied = denies.some((d) => capabilityCovers(d, 'console'));
+    const effectiveDeclared = reqs.length > 0 ? reqs : consoleDenied ? [] : ['console'];
+    const grantedCaps = Array.from(new Set(effectiveDeclared)).filter(
+      (c) =>
+        Array.from(hostPermittedCaps).some((hp) => capabilityCovers(hp, c)) &&
+        !denies.some((d) => capabilityCovers(d, c))
+    );
+
+    const session = new ContractExecutionSession(mir, contract.name, {
+      grantedCapabilities: grantedCaps,
+      virtualFiles: workspaceFiles,
+    });
+
+    const stdout: string[] = [];
+    let steps = 0;
+    let initStatus = session.isInitialized()
+      ? 'Ready (no init required)'
+      : 'Awaiting parameterized init call';
+
+    const zeroArgInit = contract.methods.find(
+      (m: any) => m.role === 'init' && m.params.length === 0
+    );
+    if (zeroArgInit) {
+      const initRes = session.callMethod(zeroArgInit.name, {
+        args: [],
+        sender: '0x0000000000000000000000000000000000000001',
+      });
+      steps += initRes.steps;
+      stdout.push(...initRes.stdout);
+      if (!initRes.ok) {
+        const durationMs = Math.round(performance.now() - startTime);
+        const errMsg = initRes.error || `Contract init '${zeroArgInit.name}' reverted`;
+        return {
+          runId,
+          timestamp: Date.now(),
+          success: false,
+          providerId: this.id,
+          projectKind: 'manifest',
+          previewKind: 'diagnostic-error',
+          resolvedEntryPath: entryPath,
+          targetId: 'mvm',
+          targetStatus: 'implemented',
+          syntaxProfile: pipelineRes.syntaxProfile,
+          outputCode: pipelineRes.disassembly || pipelineRes.outputCode,
+          ir: mir,
+          irText: pipelineRes.irText,
+          disassembly: pipelineRes.disassembly,
+          capabilityAudit: pipelineRes.capabilityAudit,
+          artifacts: pipelineRes.artifacts,
+          diagnostics: [
+            ...(pipelineRes.diagnostics || []),
+            {
+              line: 1,
+              column: 1,
+              severity: 'error',
+              source: 'runtime',
+              code: initRes.errorCode || 'E_CONTRACT_REVERT',
+              message: errMsg,
+            },
+          ],
+          logs: [`[Contract Session] ${errMsg}`],
+          durationMs,
+          error: errMsg,
+        };
+      }
+      initStatus = `Initialized via ${zeroArgInit.name}()`;
+    } else if (!session.isInitialized()) {
+      const initFn = contract.methods.find((m: any) => m.role === 'init');
+      if (initFn) {
+        initStatus = `Requires ${initFn.name}(${initFn.params.map((p: any) => p.name).join(', ')}) transaction`;
+      }
+    }
+
+    const durationMs = Math.round(performance.now() - startTime);
+    const snapshot = session.getStateSnapshot();
+    const methodRows = contract.methods
+      .map((m: any) => `${m.isPayable ? 'payable ' : ''}${m.role} ${m.name}(${m.params.map((p: any) => `${p.isSigner ? 'signer ' : ''}${p.name}`).join(', ')})`)
+      .join('\n');
+
+    stdout.unshift(
+      `Contract: ${contract.name} (${initStatus})`,
+      `State: ${JSON.stringify(snapshot)}`,
+      `Vault Balance: ${session.getContractBalance().toString()}`,
+      `Methods:\n${methodRows}`
+    );
+
+    const previewHtml = this.generateMvmPreviewHtml({
+      entryPath,
+      profile: `${pipelineRes.syntaxProfile || 'professional'} (Contract Session)`,
+      mbcSizeBytes: pipelineRes.mbcBytes?.length ?? 0,
+      returnValue: initStatus,
+      stdout,
+      steps,
+      grantedCaps,
+      durationMs,
+    });
+
+    return {
+      runId,
+      timestamp: Date.now(),
+      success: true,
+      providerId: this.id,
+      projectKind: 'manifest',
+      previewKind: 'terminal-output',
+      resolvedEntryPath: entryPath,
+      targetId: 'mvm',
+      targetStatus: 'implemented',
+      syntaxProfile: pipelineRes.syntaxProfile,
+      previewHtml,
+      outputCode: pipelineRes.disassembly || pipelineRes.outputCode,
+      ir: mir,
+      irText: pipelineRes.irText,
+      disassembly: pipelineRes.disassembly,
+      capabilityAudit: pipelineRes.capabilityAudit,
+      returnValue: initStatus,
+      vmSteps: steps,
+      artifacts: pipelineRes.artifacts,
+      diagnostics: pipelineRes.diagnostics || [],
+      logs: [
+        `[Contract Session] Loaded canonical contract "${contract.name}" (${contract.methods.length} method(s)) in ${durationMs}ms`,
+        ...stdout.map((l) => `[Contract] ${l}`),
+      ],
       durationMs,
     };
   }

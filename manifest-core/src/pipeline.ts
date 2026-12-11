@@ -8,12 +8,22 @@ import {
 import type { OptimizationPassStats } from './ir/ir-optimizer.ts';
 import type { MIRModule } from './ir/typed-ir.ts';
 import { auditWorkspaceCapabilityPolicy } from './runtime/host-providers.ts';
-import { evaluateMIRModule } from './runtime/semantic-evaluator.ts';
+import {
+  ContractCallOptions,
+  ContractCallResult,
+  ContractEventRecord,
+  ContractExecutionSession,
+  ContractRevertError,
+  evaluateMIRModule,
+} from './runtime/semantic-evaluator.ts';
 import type { SemanticEvalResult } from './runtime/semantic-evaluator.ts';
 import type { CapabilityAuditReport } from './semantics/capability-analyzer.ts';
 import type { WorkspaceFiles } from './semantics/module-resolver.ts';
 import type { SemanticDiagnostic } from './semantics/types.ts';
-import { compileSolanaProgramSource } from './solana/solana-compiler.ts';
+import {
+  compileCanonicalContractToSolana,
+  compileSolanaProgramSource,
+} from './solana/solana-compiler.ts';
 import { buildEvmSolidityTarget } from './targets/evm-solidity-target.ts';
 import { buildMoveTarget } from './targets/move-target.ts';
 import { buildNativeTargetSourceOnly } from './targets/native-target.ts';
@@ -556,6 +566,29 @@ export async function compileManifestV1(
     }
 
     case 'solana-sbf': {
+      if (mir.contracts && mir.contracts.length > 0) {
+        const solRes = compileCanonicalContractToSolana(mir);
+        const allDiags = [...check.diagnostics, ...solRes.diagnostics];
+        return {
+          success: solRes.success,
+          compilerEngine: check.compilerEngine,
+          target,
+          supportLevel: target.supportLevel,
+          compileStatus: solRes.success ? 'PARTIALLY_SUPPORTED' : 'COMPILE_FAILED',
+          validationStatus: solRes.success ? 'VALIDATION_SUCCEEDED' : 'VALIDATION_FAILED',
+          executionStatus: 'EXECUTION_NOT_AVAILABLE',
+          capabilityEntry: capEntry,
+          resolvedProfile: check.resolvedProfile,
+          diagnostics: allDiags,
+          capabilityAudit: check.capabilityAudit,
+          mir,
+          irText: check.irText,
+          rustCode: solRes.rustCode,
+          idlJson: solRes.idlJson,
+          artifacts: solRes.artifacts,
+          limitations: target.limitations,
+        };
+      }
       return {
         success: false,
         compilerEngine: check.compilerEngine,
@@ -572,7 +605,7 @@ export async function compileManifestV1(
             code: 'E_SOLANA_CONTRACT_REQUIRED',
             severity: 'error',
             message:
-              'Solana (SBF) target requires a smart-contract PROGRAM declaration (e.g. PROGRAM Counter ... END). For general-purpose Manifest programs, select another target.',
+              'Solana (SBF) target requires a canonical contract declaration (e.g. contract Counter { ... }) or legacy PROGRAM block. For general-purpose Manifest programs, select another target.',
             line: 1,
             column: 1,
           },
@@ -679,4 +712,10 @@ export async function runManifestOnRustMvm(
   };
 }
 
-export { formatManifestSource, evaluateMIRModule };
+export {
+  formatManifestSource,
+  evaluateMIRModule,
+  ContractExecutionSession,
+  ContractRevertError,
+};
+export type { ContractCallOptions, ContractCallResult, ContractEventRecord };

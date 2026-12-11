@@ -6,6 +6,11 @@ import {
   CommentNode,
   CommentStyle,
   ConstDecl,
+  ContractDecl,
+  ContractErrorDecl,
+  ContractEventDecl,
+  ContractFnRole,
+  ContractMethodDecl,
   EnumDecl,
   EnumVariantDecl,
   FnDecl,
@@ -17,6 +22,7 @@ import {
   SemanticModule,
   SemanticStmt,
   SourceSpan,
+  StateFieldDecl,
   StructDecl,
   TraitDecl,
   TraitMethodSig,
@@ -280,6 +286,7 @@ export class ProfessionalParser {
     const structs: StructDecl[] = [];
     const enums: EnumDecl[] = [];
     const traits: TraitDecl[] = [];
+    const contracts: ContractDecl[] = [];
     const constants: ConstDecl[] = [];
     const globals: VarDecl[] = [];
     const functions: FnDecl[] = [];
@@ -313,6 +320,10 @@ export class ProfessionalParser {
 
       const isExport = this.eatIdent('export') || this.eatIdent('pub');
 
+      if (this.checkIdent('contract')) {
+        contracts.push(this.parseContract(isExport));
+        continue;
+      }
       if (this.checkIdent('struct')) {
         structs.push(this.parseStruct(isExport));
         continue;
@@ -343,7 +354,7 @@ export class ProfessionalParser {
       if (isExport) {
         const tok = this.peek();
         throw new ManifestError(
-          `Expected 'fn', 'struct', 'enum', 'trait', 'const', or 'let' after 'export', found '${tok.value}'`,
+          `Expected 'contract', 'fn', 'struct', 'enum', 'trait', 'const', or 'let' after 'export', found '${tok.value}'`,
           tok.line,
           tok.col,
           'parser'
@@ -366,6 +377,7 @@ export class ProfessionalParser {
       structs,
       enums,
       traits,
+      contracts,
       constants,
       globals,
       functions,
@@ -459,6 +471,13 @@ export class ProfessionalParser {
       const end = this.expectOp('>');
       return { kind: 'MapType', keyType: k, valueType: v, span: this.makeSpan(start, end) };
     }
+    if (norm === 'StateMap' && this.eatOp('<')) {
+      const k = this.parseTypeNode();
+      this.expectPunct(',');
+      const v = this.parseTypeNode();
+      const end = this.expectOp('>');
+      return { kind: 'StateMapType', keyType: k, valueType: v, span: this.makeSpan(start, end) };
+    }
     if (norm === 'Result' && this.eatOp('<')) {
       const ok = this.parseTypeNode();
       this.expectPunct(',');
@@ -473,6 +492,7 @@ export class ProfessionalParser {
       norm === 'bool' ||
       norm === 'str' ||
       norm === 'void' ||
+      norm === 'address' ||
       norm === 'any'
     ) {
       return { kind: 'PrimitiveType', name: norm, span: this.makeSpan(start, start) };
@@ -640,16 +660,121 @@ export class ProfessionalParser {
     };
   }
 
+  private parseContract(exported: boolean): ContractDecl {
+    const start = this.expectIdentVal('contract');
+    const name = this.expectIdent().value;
+    this.expectPunct('{');
+    const stateFields: StateFieldDecl[] = [];
+    const errors: ContractErrorDecl[] = [];
+    const events: ContractEventDecl[] = [];
+    const methods: ContractMethodDecl[] = [];
+    let stateBlockCount = 0;
+
+    while (!this.checkPunct('}') && !this.isEof()) {
+      if (this.eatIdent('state')) {
+        stateBlockCount++;
+        this.expectPunct('{');
+        while (!this.checkPunct('}') && !this.isEof()) {
+          const fTok = this.expectIdent();
+          this.expectPunct(':');
+          const fType = this.parseTypeNode();
+          let init: SemanticExpr | undefined;
+          if (this.eatOp('=')) {
+            init = this.parseExpr();
+          }
+          stateFields.push({
+            name: fTok.value,
+            type: fType,
+            init,
+            span: this.makeSpan(fTok, this.prev()),
+          });
+          if (!this.eatPunct(';')) {
+            this.eatPunct(',');
+          }
+        }
+        this.expectPunct('}');
+        continue;
+      }
+
+      if (this.eatIdent('error')) {
+        const errTok = this.prev();
+        const errName = this.expectIdent().value;
+        let fields: FnParamDecl[] = [];
+        if (this.eatPunct('(')) {
+          fields = this.parseParamList();
+          this.expectPunct(')');
+        }
+        const end = this.eatPunct(';') || this.prev();
+        errors.push({ name: errName, fields, span: this.makeSpan(errTok, end) });
+        continue;
+      }
+
+      if (this.eatIdent('event')) {
+        const evTok = this.prev();
+        const evName = this.expectIdent().value;
+        this.expectPunct('(');
+        const fields = this.parseParamList();
+        this.expectPunct(')');
+        const end = this.eatPunct(';') || this.prev();
+        events.push({ name: evName, fields, span: this.makeSpan(evTok, end) });
+        continue;
+      }
+
+      const methodExport = this.eatIdent('export') || this.eatIdent('pub');
+      let isPayable = this.eatIdent('payable');
+      let role: ContractFnRole = 'helper';
+      if (this.eatIdent('init')) {
+        role = 'init';
+      } else if (this.eatIdent('entry')) {
+        role = 'entry';
+      } else if (this.eatIdent('view')) {
+        role = 'view';
+      }
+      if (!isPayable) {
+        isPayable = this.eatIdent('payable');
+      }
+
+      const fnDecl = this.parseFnDecl(methodExport || role === 'init' || role === 'entry' || role === 'view');
+      methods.push({
+        ...fnDecl,
+        role,
+        isPayable,
+      });
+    }
+
+    const end = this.expectPunct('}');
+    return {
+      name,
+      exported,
+      stateFields,
+      errors,
+      events,
+      methods,
+      span: this.makeSpan(start, end),
+      duplicateStateBlock: stateBlockCount > 1,
+    };
+  }
+
   private parseParamList(): FnParamDecl[] {
     const params: FnParamDecl[] = [];
     while (!this.checkPunct(')') && !this.isEof()) {
+      const startTok = this.peek();
+      let isSigner = false;
+      if (
+        this.checkIdent('signer') &&
+        !(this.peekAt(1).kind === 'punct' && (this.peekAt(1).value === ':' || this.peekAt(1).value === ',' || this.peekAt(1).value === ')'))
+      ) {
+        this.next();
+        isSigner = true;
+      }
       const pTok = this.expectIdent();
       this.expectPunct(':');
       const pType = this.parseTypeNode();
       params.push({
         name: pTok.value,
         type: pType,
-        span: this.makeSpan(pTok, this.prev()),
+        ...(isSigner ? { isSigner: true } : {}),
+        span: this.makeSpan(startTok, this.prev()),
       });
       if (!this.eatPunct(',')) break;
     }
@@ -806,6 +931,49 @@ export class ProfessionalParser {
         errBinding,
         catchBody,
         span: this.makeSpan(start, this.prev()),
+      };
+    }
+
+    if (this.checkIdent('emit') && this.peekAt(1).kind === 'ident') {
+      this.next();
+      const evName = this.expectIdent().value;
+      this.expectPunct('(');
+      const args = this.parseArgList();
+      this.expectPunct(')');
+      const end = this.eatPunct(';') || this.prev();
+      return {
+        kind: 'EmitStmt',
+        eventName: evName,
+        args,
+        span: this.makeSpan(start, end),
+      };
+    }
+
+    if (this.eatIdent('check')) {
+      const condition = this.parseExprNoStructLit();
+      this.expectIdentVal('else');
+      this.expectIdentVal('fail');
+      let errorName = '__MessageError';
+      let args: SemanticExpr[] = [];
+      let messageExpr: SemanticExpr | undefined;
+      if (this.peek().kind === 'string') {
+        messageExpr = this.parsePrimary();
+        args = [messageExpr];
+      } else {
+        errorName = this.expectIdent().value;
+        if (this.eatPunct('(')) {
+          args = this.parseArgList();
+          this.expectPunct(')');
+        }
+      }
+      const end = this.eatPunct(';') || this.prev();
+      return {
+        kind: 'CheckFailStmt',
+        condition,
+        errorName,
+        args,
+        ...(messageExpr ? { messageExpr } : {}),
+        span: this.makeSpan(start, end),
       };
     }
 
@@ -1257,6 +1425,10 @@ export class ProfessionalParser {
 
   private peek(): PToken {
     return this.tokens[this.pos] || this.tokens[this.tokens.length - 1];
+  }
+
+  private peekAt(offset: number): PToken {
+    return this.tokens[Math.min(this.pos + offset, this.tokens.length - 1)];
   }
 
   private prev(): PToken {

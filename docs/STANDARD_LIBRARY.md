@@ -89,3 +89,18 @@ Paths must be non-empty workspace-relative paths; NUL bytes (`\0`), absolute/dri
 |---|---|---|---|---|
 | `net.get` | `net.get`, `std::net::get`, `fetch` | `net` | `(str) -> str` | Performs synchronous HTTP GET only when `net` is declared, granted, and `networkHandler` is configured; otherwise fails with `E_MVM_PROVIDER_UNAVAILABLE` (never emits synthetic `200 OK` data). |
 | `db.query` | `db.query`, `std::db::query` | `db` | `(str) -> str` | Executes query only when `db` is declared, granted, and `dbHandler` is configured; otherwise fails with `E_MVM_PROVIDER_UNAVAILABLE` (never returns mock `'[]'`). |
+
+---
+
+## 3. Chain-Neutral Contract Primitives & Capabilities (`state`, `token`, `event`)
+
+Canonical smart contracts (`contract` / `CONTRACT`) integrate with `HostProviderRegistry` and static capability analysis via three contract-domain capabilities:
+
+| Symbol / Operation | Capability | Signature / Context | Semantics |
+|---|---|---|---|
+| `self.<field>`, `StateMap.get` / `contains` | `state` | Contract `state` block only (`E_STATEMAP_OUTSIDE_CONTRACT` otherwise) | Reads persistent contract storage or `StateMap<K, V>`. `get(k)` returns the zero-value of `V` when absent. |
+| `self.<field> = v`, `StateMap.set` / `remove` | `state` | Non-`view` contract methods (`E_VIEW_MUTATION` in `view`) | Mutates persistent contract storage with atomic snapshot rollback on revert. |
+| `token.deposit(from, amount)` | `token` | `payable entry` contract methods only (`E_NOT_PAYABLE` otherwise) | Accepts attached funds from `from: Signer<Address>` (`amount: i64 >= 0`); traps with rollback on insufficient attached value. |
+| `token.transfer(to, amount)` | `token` | Non-`view` contract methods (`E_VIEW_MUTATION` in `view`) | Transfers `amount: i64 >= 0` from contract vault to `to: Address`; traps with rollback if contract balance is insufficient. |
+| `emit EventName(args...)` | `event` | Non-`view` contract methods (`E_VIEW_MUTATION` in `view`) | Appends structured typed event to transaction log; discarded atomically on transaction revert. |
+

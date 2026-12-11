@@ -1,5 +1,5 @@
 import { BinaryOp } from '../core/ast-v2.ts';
-import { MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
+import { ContractMIR, MIRExpr, MIRFunction, MIRModule, MIRStmt } from '../ir/typed-ir.ts';
 import { capabilityCovers, capabilityOverlaps } from '../runtime/host-providers.ts';
 import { formatSemanticType, SemanticDiagnostic, SemanticType } from '../semantics/types.ts';
 import { CompilerTargetArtifact } from './target-registry.ts';
@@ -58,9 +58,11 @@ function isReferenceType(t: SemanticType): boolean {
 class SolidityLowering {
   private readonly diagnostics: SemanticDiagnostic[] = [];
   private readonly module: MIRModule;
+  private readonly contract: ContractMIR | null;
   private readonly arrayPushHelpers = new Map<string, string>();
   private needsI64ToStr = false;
   private needsBoolToStr = false;
+  private needsAddrToStr = false;
   private needsBytes32ToHex = false;
   private needsStrEq = false;
   private needsAbsI64 = false;
@@ -69,6 +71,7 @@ class SolidityLowering {
 
   constructor(module: MIRModule) {
     this.module = module;
+    this.contract = module.contracts && module.contracts.length > 0 ? module.contracts[0] : null;
   }
 
   private diag(code: string, message: string, line = 1, column = 1) {
@@ -81,6 +84,9 @@ class SolidityLowering {
         return 'int64';
       case 'bool':
         return 'bool';
+      case 'address':
+      case 'signer':
+        return 'address';
       case 'str':
         return forParamOrReturn ? 'string memory' : 'string';
       case 'array': {
@@ -139,6 +145,9 @@ class SolidityLowering {
         return 'int64(0)';
       case 'bool':
         return 'false';
+      case 'address':
+      case 'signer':
+        return 'address(0)';
       case 'str':
         return '""';
       case 'array':
@@ -272,6 +281,10 @@ class SolidityLowering {
             this.needsBoolToStr = true;
             return `_m_bool_to_str(${inner})`;
           }
+          if (expr.operand.type.kind === 'address' || expr.operand.type.kind === 'signer') {
+            this.needsAddrToStr = true;
+            return `_m_addr_to_str(${inner})`;
+          }
           if (expr.operand.type.kind === 'str') {
             return inner;
           }
@@ -371,6 +384,12 @@ class SolidityLowering {
           expr.span.column
         );
         return 'int64(0)';
+      case 'ContractStateGet':
+        return `_state_${safeIdent(expr.fieldName, '')}`;
+      case 'StateMapGet':
+        return `_sm_${safeIdent(expr.fieldName, '')}[${this.lowerExpr(expr.key, fn)}]`;
+      case 'StateMapContains':
+        return `_sm_has_${safeIdent(expr.fieldName, '')}[${this.lowerExpr(expr.key, fn)}]`;
     }
   }
 
@@ -462,6 +481,10 @@ class SolidityLowering {
           this.needsBoolToStr = true;
           return `_m_bool_to_str(${args[0] ?? 'false'})`;
         }
+        if (arg0?.type.kind === 'address' || arg0?.type.kind === 'signer') {
+          this.needsAddrToStr = true;
+          return `_m_addr_to_str(${args[0] ?? 'address(0)'})`;
+        }
         if (arg0?.type.kind === 'str') {
           return args[0] ?? '""';
         }
@@ -495,7 +518,15 @@ class SolidityLowering {
     }
   }
 
-  private lowerStmt(stmt: MIRStmt, fn: MIRFunction, indent: string, loopDepth: number, out: string[]): void {
+  private lowerStmt(
+    stmt: MIRStmt,
+    fn: MIRFunction,
+    indent: string,
+    loopDepth: number,
+    out: string[],
+    markInitializedOnReturn = false,
+    methodIsPayable = false
+  ): void {
     switch (stmt.kind) {
       case 'StoreLocal': {
         const local = fn.locals[stmt.slot];
@@ -550,10 +581,10 @@ class SolidityLowering {
       case 'If': {
         const cond = this.lowerExpr(stmt.condition, fn);
         out.push(`${indent}if (${cond}) {`);
-        for (const s of stmt.thenBranch) this.lowerStmt(s, fn, indent + '    ', loopDepth, out);
+        for (const s of stmt.thenBranch) this.lowerStmt(s, fn, indent + '    ', loopDepth, out, markInitializedOnReturn, methodIsPayable);
         if (stmt.elseBranch.length > 0) {
           out.push(`${indent}} else {`);
-          for (const s of stmt.elseBranch) this.lowerStmt(s, fn, indent + '    ', loopDepth, out);
+          for (const s of stmt.elseBranch) this.lowerStmt(s, fn, indent + '    ', loopDepth, out, markInitializedOnReturn, methodIsPayable);
         }
         out.push(`${indent}}`);
         return;
@@ -561,7 +592,7 @@ class SolidityLowering {
       case 'While': {
         const cond = this.lowerExpr(stmt.condition, fn);
         out.push(`${indent}while (${cond}) {`);
-        for (const s of stmt.body) this.lowerStmt(s, fn, indent + '    ', loopDepth + 1, out);
+        for (const s of stmt.body) this.lowerStmt(s, fn, indent + '    ', loopDepth + 1, out, markInitializedOnReturn, methodIsPayable);
         out.push(`${indent}}`);
         return;
       }
@@ -580,12 +611,71 @@ class SolidityLowering {
         out.push(`${indent}continue;`);
         return;
       case 'Return': {
+        if (markInitializedOnReturn) {
+          out.push(`${indent}_initialized = true;`);
+        }
         if (!stmt.value || stmt.value.kind === 'ConstVoid') {
           out.push(`${indent}return;`);
         } else {
           const val = this.lowerExpr(stmt.value, fn);
           out.push(`${indent}return ${val};`);
         }
+        return;
+      }
+      case 'ContractStateSet': {
+        const val = this.lowerExpr(stmt.value, fn);
+        out.push(`${indent}_state_${safeIdent(stmt.fieldName, '')} = ${val};`);
+        return;
+      }
+      case 'StateMapSet': {
+        const key = this.lowerExpr(stmt.key, fn);
+        const val = this.lowerExpr(stmt.value, fn);
+        const ident = safeIdent(stmt.fieldName, '');
+        out.push(`${indent}_sm_${ident}[${key}] = ${val};`);
+        out.push(`${indent}_sm_has_${ident}[${key}] = true;`);
+        return;
+      }
+      case 'StateMapRemove': {
+        const key = this.lowerExpr(stmt.key, fn);
+        const ident = safeIdent(stmt.fieldName, '');
+        out.push(`${indent}delete _sm_${ident}[${key}];`);
+        out.push(`${indent}delete _sm_has_${ident}[${key}];`);
+        return;
+      }
+      case 'EmitEvent': {
+        const args = stmt.args.map((a) => this.lowerExpr(a, fn)).join(', ');
+        out.push(`${indent}emit ${safeIdent(stmt.eventName, 'Ev_')}(${args});`);
+        return;
+      }
+      case 'CheckFail': {
+        const cond = this.lowerExpr(stmt.condition, fn);
+        const args = stmt.args.map((a) => this.lowerExpr(a, fn)).join(', ');
+        out.push(`${indent}if (!(${cond})) revert ${safeIdent(stmt.errorName, 'Err_')}(${args});`);
+        return;
+      }
+      case 'TokenDeposit': {
+        if (!methodIsPayable) {
+          this.diag('E_NOT_PAYABLE', 'token.deposit requires a payable entry method in EVM Solidity.', stmt.span.line, stmt.span.column);
+          return;
+        }
+        const fromExpr = this.lowerExpr(stmt.from, fn);
+        const amtExpr = this.lowerExpr(stmt.amount, fn);
+        out.push(`${indent}{`);
+        out.push(`${indent}    int64 __depAmt = ${amtExpr};`);
+        out.push(`${indent}    require(msg.sender == (${fromExpr}), "UnauthorizedSigner");`);
+        out.push(`${indent}    require(__depAmt >= 0 && uint256(int256(__depAmt)) <= msg.value, "InsufficientDeposit");`);
+        out.push(`${indent}}`);
+        return;
+      }
+      case 'TokenTransfer': {
+        const toExpr = this.lowerExpr(stmt.to, fn);
+        const amtExpr = this.lowerExpr(stmt.amount, fn);
+        out.push(`${indent}{`);
+        out.push(`${indent}    int64 __txAmt = ${amtExpr};`);
+        out.push(`${indent}    require(__txAmt >= 0 && address(this).balance >= uint256(int256(__txAmt)), "InsufficientContractBalance");`);
+        out.push(`${indent}    (bool __ok, ) = payable(${toExpr}).call{value: uint256(int256(__txAmt))}("");`);
+        out.push(`${indent}    require(__ok, "TokenTransferFailed");`);
+        out.push(`${indent}}`);
         return;
       }
       case 'Match': {
@@ -609,7 +699,7 @@ class SolidityLowering {
             const patExpr = `${safeIdent(pat.enumName, 'E_')}.${safeIdent(pat.variantName, 'V_')}`;
             out.push(`${indent}${first ? 'if' : '} else if'} (${tmpVar} == ${patExpr}) {`);
             first = false;
-            for (const s of arm.body) this.lowerStmt(s, fn, indent + '    ', loopDepth, out);
+            for (const s of arm.body) this.lowerStmt(s, fn, indent + '    ', loopDepth, out, markInitializedOnReturn, methodIsPayable);
           } else if (pat.kind === 'Wildcard') {
             if (first) {
               out.push(`${indent}{`);
@@ -617,7 +707,7 @@ class SolidityLowering {
               out.push(`${indent}} else {`);
             }
             first = false;
-            for (const s of arm.body) this.lowerStmt(s, fn, indent + '    ', loopDepth, out);
+            for (const s of arm.body) this.lowerStmt(s, fn, indent + '    ', loopDepth, out, markInitializedOnReturn, methodIsPayable);
             out.push(`${indent}}`);
             return;
           } else {
@@ -635,7 +725,7 @@ class SolidityLowering {
             }
             out.push(`${indent}${first ? 'if' : '} else if'} (${cond}) {`);
             first = false;
-            for (const s of arm.body) this.lowerStmt(s, fn, indent + '    ', loopDepth, out);
+            for (const s of arm.body) this.lowerStmt(s, fn, indent + '    ', loopDepth, out, markInitializedOnReturn, methodIsPayable);
           }
         }
         if (!first) {
@@ -667,9 +757,20 @@ class SolidityLowering {
         }
       }
     }
-    const contractName = toContractName(this.module.moduleName);
-    const entryName = this.module.entryFunction || 'main';
-    const entryFn = this.module.functions.find((f) => f.name === entryName);
+    if (this.module.contracts.length > 1) {
+      this.diag(
+        'E_EVM_MULTIPLE_CONTRACTS',
+        `EVM Solidity module lowering currently supports one canonical contract per module (found ${this.module.contracts.length}).`
+      );
+    }
+
+    const contractName = this.contract ? safeIdent(this.contract.name, 'C_') : toContractName(this.module.moduleName);
+    const entryName = this.contract
+      ? this.contract.methods.find((m) => m.role === 'init' || m.role === 'entry')?.name || this.module.entryFunction || 'main'
+      : this.module.entryFunction || 'main';
+    const entryFn = this.contract
+      ? this.contract.methods.find((m) => m.name === entryName)
+      : this.module.functions.find((f) => f.name === entryName);
     const entryReturnKind: SemanticType['kind'] = entryFn?.returnType.kind ?? 'void';
 
     const lines: string[] = [];
@@ -680,6 +781,22 @@ class SolidityLowering {
     lines.push('');
     lines.push(`contract ${contractName} {`);
     lines.push('    event ManifestLog(string message);');
+
+    // Contract custom errors & events
+    if (this.contract) {
+      for (const err of this.contract.errors) {
+        const fieldsSig = err.fields
+          .map((f) => `${this.mapType(f.type, false, err.span)} ${safeIdent(f.name, 'f_')}`)
+          .join(', ');
+        lines.push(`    error ${safeIdent(err.name, 'Err_')}(${fieldsSig});`);
+      }
+      for (const ev of this.contract.events) {
+        const fieldsSig = ev.fields
+          .map((f) => `${this.mapType(f.type, false, ev.span)} ${safeIdent(f.name, 'f_')}`)
+          .join(', ');
+        lines.push(`    event ${safeIdent(ev.name, 'Ev_')}(${fieldsSig});`);
+      }
+    }
 
     // Struct definitions
     for (const st of this.module.structs) {
@@ -716,16 +833,70 @@ class SolidityLowering {
       }
     }
 
-    // Constructor calling __init__ if present
+    // Canonical contract state fields & lifecycle
+    const hasContractInit = Boolean(this.contract?.methods.some((m) => m.role === 'init'));
+    if (this.contract) {
+      lines.push('');
+      lines.push(`    bool private _initialized = ${hasContractInit ? 'false' : 'true'};`);
+      for (const sf of this.contract.stateFields) {
+        const ident = safeIdent(sf.name, '');
+        if (sf.type.kind === 'state_map') {
+          if (
+            sf.type.key.kind !== 'i64' &&
+            sf.type.key.kind !== 'bool' &&
+            sf.type.key.kind !== 'str' &&
+            sf.type.key.kind !== 'address' &&
+            sf.type.key.kind !== 'signer'
+          ) {
+            this.diag(
+              'E_EVM_UNSUPPORTED_TYPE',
+              `StateMap '${sf.name}' key type '${formatSemanticType(sf.type.key)}' is not supported as a Solidity mapping key.`,
+              sf.span.line,
+              sf.span.column
+            );
+            continue;
+          }
+          const kSol = this.mapType(sf.type.key, false, sf.span);
+          const vSol = this.mapType(sf.type.value, false, sf.span);
+          lines.push(`    mapping(${kSol} => ${vSol}) private _sm_${ident};`);
+          lines.push(`    mapping(${kSol} => bool) private _sm_has_${ident};`);
+        } else {
+          const fSol = this.mapType(sf.type, false, sf.span);
+          lines.push(`    ${fSol} private _state_${ident};`);
+        }
+      }
+    }
+
+    // Constructor calling __init__ or applying state field default initializers
     const hasInit = this.module.functions.some((f) => f.name === '__init__');
-    if (hasInit) {
+    const stateInits = (this.contract?.stateFields || []).filter((sf) => sf.type.kind !== 'state_map' && sf.defaultInit);
+    if (hasInit || stateInits.length > 0) {
+      const dummyFn: MIRFunction = {
+        name: '__ctor__',
+        exported: false,
+        isAsync: false,
+        isEntry: false,
+        isSynthetic: true,
+        params: [],
+        locals: [],
+        returnType: { kind: 'void' },
+        effects: [],
+        body: [],
+        span: { line: 1, column: 1, endLine: 1, endColumn: 1 },
+      };
       lines.push('');
       lines.push('    constructor() {');
-      lines.push(`        ${safeIdent('__init__', 'fn_')}();`);
+      if (hasInit) {
+        lines.push(`        ${safeIdent('__init__', 'fn_')}();`);
+      }
+      for (const sf of stateInits) {
+        const exprSql = this.lowerExpr(sf.defaultInit!, dummyFn);
+        lines.push(`        _state_${safeIdent(sf.name, '')} = ${exprSql};`);
+      }
       lines.push('    }');
     }
 
-    // Functions
+    // Module Functions
     const functionBlocks: string[] = [];
     for (const fn of this.module.functions) {
       const solFnName = fn.name === entryName ? entryName : safeIdent(fn.name, 'fn_');
@@ -757,6 +928,73 @@ class SolidityLowering {
 
       fnLines.push('    }');
       functionBlocks.push(...fnLines);
+    }
+
+    // Canonical Contract Methods
+    if (this.contract) {
+      for (const m of this.contract.methods) {
+        if (m.signerParams.length > 1) {
+          this.diag(
+            'E_EVM_MULTIPLE_SIGNERS',
+            `Method '${m.name}' declares ${m.signerParams.length} Signer parameters (${m.signerParams.join(', ')}); EVM Solidity supports a single msg.sender signer per transaction.`,
+            m.span.line,
+            m.span.column
+          );
+        }
+
+        const solFnName = safeIdent(m.name, 'fn_');
+        const paramsSig = m.params
+          .map((p) => `${this.mapType(p.type, true, p.span)} _l_${p.slot}_${safeIdent(p.name, '')}`)
+          .join(', ');
+        const retStr =
+          m.returnType.kind === 'void'
+            ? ''
+            : ` returns (${this.mapType(m.returnType, true, m.span)})`;
+        const visMod =
+          m.role === 'helper'
+            ? 'internal'
+            : m.role === 'view'
+            ? 'public view'
+            : m.isPayable
+            ? 'public payable'
+            : 'public';
+
+        const fnLines: string[] = [];
+        fnLines.push('');
+        fnLines.push(`    function ${solFnName}(${paramsSig}) ${visMod}${retStr} {`);
+
+        if (m.role === 'init') {
+          fnLines.push(`        require(!_initialized, "AlreadyInitialized");`);
+        } else if (m.role === 'entry' && hasContractInit) {
+          fnLines.push(`        require(_initialized, "ContractNotInitialized");`);
+        }
+
+        for (const spName of m.signerParams) {
+          const spParam = m.params.find((p) => p.name === spName);
+          if (spParam) {
+            fnLines.push(`        require(msg.sender == _l_${spParam.slot}_${safeIdent(spParam.name, '')}, "UnauthorizedSigner");`);
+          }
+        }
+
+        const paramSlots = new Set(m.params.map((p) => p.slot));
+        for (const loc of m.locals) {
+          if (paramSlots.has(loc.slot)) continue;
+          const declType = this.mapLocalDeclType(loc.type, loc.span);
+          const defVal = this.defaultValue(loc.type, loc.span);
+          fnLines.push(`        ${declType} _l_${loc.slot}_${safeIdent(loc.name, '')} = ${defVal};`);
+        }
+
+        const isInit = m.role === 'init';
+        for (const s of m.body) {
+          this.lowerStmt(s, m, '        ', 0, fnLines, isInit, m.isPayable);
+        }
+        if (isInit) {
+          fnLines.push(`        _initialized = true;`);
+        }
+
+        fnLines.push('    }');
+        functionBlocks.push(...fnLines);
+      }
     }
 
     // Helpers
@@ -806,6 +1044,23 @@ class SolidityLowering {
         '',
         '    function _m_bool_to_str(bool b) internal pure returns (string memory) {',
         '        return b ? "true" : "false";',
+        '    }'
+      );
+    }
+    if (this.needsAddrToStr) {
+      helperLines.push(
+        '',
+        '    function _m_addr_to_str(address a) internal pure returns (string memory) {',
+        '        bytes memory hexChars = "0123456789abcdef";',
+        '        bytes20 b = bytes20(a);',
+        '        bytes memory out = new bytes(42);',
+        '        out[0] = "0"; out[1] = "x";',
+        '        for (uint256 i = 0; i < 20; i++) {',
+        '            uint8 v = uint8(b[i]);',
+        '            out[2 + i * 2] = hexChars[v >> 4];',
+        '            out[2 + i * 2 + 1] = hexChars[v & 0x0f];',
+        '        }',
+        '        return string(out);',
         '    }'
       );
     }

@@ -1,0 +1,50 @@
+MODULE vault
+
+REQUIRES state, token, event
+
+EXPORT CONTRACT Vault
+    STATE
+        owner: Address
+        total_deposited: Int = 0
+        balances: StateMap<Address, Int>
+    END
+
+    ERROR Unauthorized(caller: Address)
+    ERROR ZeroAmount()
+    ERROR InsufficientBalance(available: Int, needed: Int)
+
+    EVENT Initialized(owner: Address)
+    EVENT Deposited(sender: Address, amount: Int)
+    EVENT Withdrawn(recipient: Address, amount: Int)
+
+    INIT FUNCTION initialize(SIGNER owner: Address) EFFECTS state, event
+        SET self.owner TO owner
+        EMIT Initialized(owner)
+    END
+
+    PAYABLE ENTRY FUNCTION deposit(SIGNER sender: Address, amount: Int) EFFECTS state, token, event
+        CHECK amount > 0 ELSE FAIL ZeroAmount()
+        token.deposit(sender, amount)
+        LET prev: Int = self.balances.get(sender)
+        self.balances.set(sender, prev + amount)
+        SET self.total_deposited TO self.total_deposited + amount
+        EMIT Deposited(sender, amount)
+    END
+
+    ENTRY FUNCTION withdraw(SIGNER caller: Address, recipient: Address, amount: Int) EFFECTS state, token, event
+        CHECK amount > 0 ELSE FAIL ZeroAmount()
+        LET bal: Int = self.balances.get(caller)
+        CHECK bal >= amount ELSE FAIL InsufficientBalance(bal, amount)
+        self.balances.set(caller, bal - amount)
+        token.transfer(recipient, amount)
+        EMIT Withdrawn(recipient, amount)
+    END
+
+    VIEW FUNCTION balance_of(account: Address) RETURNS Int EFFECTS state
+        RETURN self.balances.get(account)
+    END
+
+    VIEW FUNCTION owner_of() RETURNS Address EFFECTS state
+        RETURN self.owner
+    END
+END

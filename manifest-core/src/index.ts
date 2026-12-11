@@ -54,4 +54,5 @@ export * from './backend/manifest-server.ts';
 export * from './framework/manifest-framework-modules.ts';
 export * from './interop/foreign-interop.ts';
 export * from './engine/rust-engine.ts';
+export * from './engine/stage12-engine.ts';
 export * from './pipeline.ts';

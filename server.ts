@@ -518,7 +518,7 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
     }
   });
 
-  // Solana Anchor Generation & LiteSVM Verification Endpoint
+  // Solana Anchor Generation & Verification Endpoint (canonical contracts + standalone PROGRAM)
   app.post('/api/solana/verify', async (req: Request, res: Response) => {
     try {
       const { source } = req.body;
@@ -530,9 +530,46 @@ export function createManifestServerApp(options: ManifestServerOptions = {}) {
       }
 
       if (!isSolanaProgramSource(source)) {
+        const compiled = await compileManifestV1(source, { target: 'solana-sbf', optimize: true });
+        if (compiled.mir?.contracts && compiled.mir.contracts.length > 0) {
+          if (!compiled.success || !compiled.rustCode || !compiled.idlJson) {
+            return res.status(400).json({
+              success: false,
+              mode: 'canonical-contract',
+              error:
+                compiled.diagnostics
+                  .filter((d) => d.severity === 'error')
+                  .map((d) => `${d.code}: ${d.message}`)
+                  .join('; ') || 'Failed to compile canonical contract for Solana.',
+              diagnostics: compiled.diagnostics,
+            });
+          }
+          const idl = JSON.parse(compiled.idlJson);
+          return res.json({
+            success: true,
+            mode: 'canonical-contract',
+            anchor: {
+              rustCode: compiled.rustCode,
+              idlJson: compiled.idlJson,
+              idl,
+            },
+            artifacts: compiled.artifacts.map((a) => ({
+              filename: a.filename,
+              mimeType: a.mimeType,
+              text: a.text,
+            })),
+            litesvm: {
+              success: false,
+              mode: 'anchor-source-only',
+              passedCount: 0,
+              totalCount: 0,
+              note: 'Anchor Rust + IDL generated for canonical Manifest contract; SBF binary compilation and LiteSVM execution require host anchor/cargo-build-sbf.',
+            },
+          });
+        }
         return res.status(400).json({
           success: false,
-          error: 'No standalone Solana PROGRAM block found. Declare `PROGRAM MyProgram ... END`.',
+          error: 'No canonical `contract Name { ... }` or standalone Solana `PROGRAM MyProgram ... END` block found.',
         });
       }
 

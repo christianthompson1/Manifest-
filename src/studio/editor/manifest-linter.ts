@@ -1,7 +1,7 @@
 /**
  * Manifest Language Intelligence & Diagnostics for CodeMirror 6
- * Bridges the authoritative Manifest v1.0 Rust Compiler Engine (Beginner & Professional)
- * and standalone Solana Contract (`PROGRAM`) parser into real-time CodeMirror 6 diagnostics.
+ * Bridges the Manifest v1.0 Compiler Engine (General-Purpose & Stage 12 Unified Contracts across Beginner & Professional)
+ * and legacy Solana Contract (`PROGRAM`) parser into real-time CodeMirror 6 diagnostics.
  */
 
 import { Diagnostic, linter } from '@codemirror/lint';

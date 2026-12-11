@@ -101,6 +101,9 @@ export const AUTHORITATIVE_CAPABILITIES = new Set<string>([
   'env',
   'process',
   'ui',
+  'state',
+  'token',
+  'event',
 ]);
 
 export function isValidCapabilityName(cap: string): boolean {

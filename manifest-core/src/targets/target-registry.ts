@@ -148,10 +148,10 @@ export const COMPILER_TARGETS: CompilerTargetSpec[] = [
     artifactExtensions: ['.rs', '.idl.json'],
     requiredToolchains: ['Anchor / cargo-build-sbf (for deployable .so ELF binary)'],
     limitations: [
-      'Compiles standalone `PROGRAM ... END` contracts to Anchor Rust source and Anchor IDL JSON with semantic validation and deterministic simulation; compiling deployable SBF `.so` binaries requires external `cargo-build-sbf` / `anchor`.',
+      'Compiles canonical Stage 12 contracts (`contract`/`CONTRACT`, single-key `StateMap` PDAs, `Address`/`Signer<Address>`, `token.deposit`/`token.transfer`) and standalone `PROGRAM ... END` contracts to Anchor 0.30+ Rust + IDL JSON; compiling deployable SBF `.so` binaries requires external `cargo-build-sbf` / `anchor`.',
     ],
     description:
-      'Compiles Manifest smart contracts (`PROGRAM ... END`) to Anchor 0.30+ Rust programs and IDL JSON with semantic invariant checks and local account simulation.',
+      'Compiles canonical Manifest smart contracts (`contract`/`CONTRACT`) and standalone `PROGRAM ... END` programs to Anchor 0.30+ Rust programs and IDL JSON.',
   },
   {
     id: 'evm-solidity',
@@ -170,11 +170,11 @@ export const COMPILER_TARGETS: CompilerTargetSpec[] = [
     artifactExtensions: ['.sol', '.abi.json', '.bin'],
     requiredToolchains: ['Bundled `solc` (0.8.39) + `@ethereumjs/evm` (Node / Server / CLI)'],
     limitations: [
-      'Supports Solidity ^0.8.20 integer (i64), bool, string, struct, array, contract storage globals, loops, capability guards, and console events. Floats (f64) and host fs/net intrinsics fail with E_EVM_UNSUPPORTED_* diagnostics.',
+      'Supports canonical Stage 12 contracts (`state`, `StateMap`, `Address`/`Signer<Address>`, custom errors/events, `init`/`entry`/`view`/`payable`) and Solidity ^0.8.20 general MIR. Floats (f64) and host fs/net intrinsics fail with E_EVM_UNSUPPORTED_* diagnostics.',
       'Full `solc` bytecode compilation and `@ethereumjs/evm` execution run in Node CLI and Studio server API; browser-only builds emit verified Solidity source.',
     ],
     description:
-      'Lowers Typed Manifest IR to Solidity ^0.8.20 contracts, compiles real EVM bytecode via `solc`, and executes contract calls in `@ethereumjs/evm`.',
+      'Lowers canonical Manifest contracts and Typed MIR to Solidity ^0.8.20, compiles EVM bytecode via `solc`, and executes calls in `@ethereumjs/evm`.',
   },
   {
     id: 'move',
@@ -193,11 +193,11 @@ export const COMPILER_TARGETS: CompilerTargetSpec[] = [
     artifactExtensions: ['.move', 'Move.toml'],
     requiredToolchains: ['Host Aptos / Move CLI (`aptos` or `move`)'],
     limitations: [
-      'Targets Aptos Move unsigned `u64` resource modules (`0x1` dialect). Negative integer literals, floats (f64), maps, algebraic enums, and host syscalls fail cleanly with E_MOVE_UNSUPPORTED_* diagnostics.',
+      'Lowers canonical Stage 12 contracts (resource `has key` state, `aptos_std::table::Table`, `&signer`, `#[event]`, `#[view]`) to Aptos Move unsigned `u64` modules. Negative integer literals, floats (f64), algebraic enums, and host syscalls fail cleanly with E_MOVE_*.',
       'Emits `Move.toml` + `sources/*.move`; bytecode compilation and VM execution require external `aptos` or `move` CLI on host PATH.',
     ],
     description:
-      'Lowers compatible Typed Manifest IR to Aptos Move modules (`Move.toml` + `.move`) and invokes host Aptos/Move CLI bytecode verification when installed.',
+      'Lowers canonical Manifest contracts and compatible Typed MIR to Aptos Move modules (`Move.toml` + `.move`) and invokes host Aptos/Move CLI when installed.',
   },
   {
     id: 'ton-tact',
@@ -216,11 +216,11 @@ export const COMPILER_TARGETS: CompilerTargetSpec[] = [
     artifactExtensions: ['.tact', 'tact.config.json', '.boc'],
     requiredToolchains: ['Bundled `@tact-lang/compiler` + `@ton/sandbox` TVM (Node / Server / CLI)'],
     limitations: [
-      'Supports Tact contract state globals, pure/getter functions, integer (checked i64 bounds), bool, structs, capability guards, control flow, and loops. Floats (f64), dynamic JS arrays, and host fs/net intrinsics fail with E_TACT_UNSUPPORTED_* diagnostics.',
+      'Lowers canonical Stage 12 contracts (`state`, `StateMap<i64|Address, ...>`, `Address`/`Signer<Address>`, `require` errors, `emit` messages, `token.deposit`/`token.transfer`) and Tact MIR. String-keyed StateMaps fail with E_TACT_UNSUPPORTED_STATEMAP_KEY.',
       'Full Tact -> FunC -> BoC compilation and local TVM execution via `@ton/sandbox` run in Node CLI and Studio server API; browser-only builds emit `.tact` + `tact.config.json`.',
     ],
     description:
-      'Lowers Typed Manifest IR to TON Tact contracts, compiles real FunC + BoC bytecode via `@tact-lang/compiler`, and deploys/executes on `@ton/sandbox` TVM.',
+      'Lowers canonical Manifest contracts and Typed MIR to TON Tact, compiles FunC + BoC bytecode via `@tact-lang/compiler`, and deploys/executes on `@ton/sandbox` TVM.',
   },
 ];
 
